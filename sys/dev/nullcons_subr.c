@@ -106,6 +106,21 @@ static u_int nullcn_in_head;		/* host writes here */
 static u_int nullcn_in_tail;		/* reads drain from here */
 static int nullcn_eof;			/* host stdin closed: reads see EOF */
 
+/*
+ * Minimal canonical line discipline for the console.  nullcons has no tty
+ * line discipline on the input side (nullcndev_read drains the raw ring),
+ * so typed characters were neither echoed nor line-buffered and the host
+ * terminal's Enter (\r) was never turned into \n -- the shell saw a stream
+ * of un-echoed bytes with no line terminator and looked "dead" to a user.
+ * We buffer one line here: echo printable bytes, erase on backspace, and
+ * flush the completed line (plus \n) into the input ring on Enter.
+ */
+#define	NULLCN_LINE	256
+static uint8_t nullcn_line[NULLCN_LINE];
+static u_int nullcn_llen;
+
+void	nullcnputc(dev_t, int);		/* defined below */
+
 int	wasm_console_input(int);
 int	wasm_console_has_input(void);
 void	wasm_console_eof(void);
@@ -113,12 +128,48 @@ void	wasm_console_eof(void);
 int
 wasm_console_input(int c)
 {
-	u_int next = (nullcn_in_head + 1) % NULLCN_INQ;
+	u_int next;
 
-	if (next == nullcn_in_tail)
-		return 0;		/* full: drop the byte */
-	nullcn_inq[nullcn_in_head] = (uint8_t)c;
-	nullcn_in_head = next;
+	if (c == '\r')
+		c = '\n';			/* ICRNL: Enter sends \r */
+
+	if (c == '\n') {
+		/* End of line: echo newline, then flush the buffered line
+		 * plus the \n into the input ring so the reader gets a
+		 * complete, newline-terminated line. */
+		nullcnputc(NODEV, '\r');
+		nullcnputc(NODEV, '\n');
+		for (u_int i = 0; i < nullcn_llen; i++) {
+			next = (nullcn_in_head + 1) % NULLCN_INQ;
+			if (next == nullcn_in_tail)
+				break;		/* ring full: truncate */
+			nullcn_inq[nullcn_in_head] = nullcn_line[i];
+			nullcn_in_head = next;
+		}
+		nullcn_llen = 0;
+		next = (nullcn_in_head + 1) % NULLCN_INQ;
+		if (next != nullcn_in_tail) {
+			nullcn_inq[nullcn_in_head] = '\n';
+			nullcn_in_head = next;
+		}
+		return 1;
+	}
+
+	if (c == '\b' || c == 0x7f) {		/* VERASE */
+		if (nullcn_llen > 0) {
+			nullcn_llen--;
+			nullcnputc(NODEV, '\b');
+			nullcnputc(NODEV, ' ');
+			nullcnputc(NODEV, '\b');
+		}
+		return 1;
+	}
+
+	if (c >= 0x20 && c < 0x7f) {		/* printable: echo + buffer */
+		if (nullcn_llen < NULLCN_LINE - 1)
+			nullcn_line[nullcn_llen++] = (uint8_t)c;
+		nullcnputc(NODEV, c);
+	}
 	return 1;
 }
 
