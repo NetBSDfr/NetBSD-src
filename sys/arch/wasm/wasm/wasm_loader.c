@@ -272,6 +272,8 @@ struct wasm_child {
 	int		c_running;
 	int		c_exited;
 	int		c_exitcode;
+	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
+	int		c_termsig;	/* signal it died from (wait status) */
 	int		c_rv;		/* _start return value */
 	void		*c_i486;	/* i486 guest task, NULL for wasm */
 	struct wasm_start_info c_si;
@@ -281,6 +283,10 @@ struct wasm_child {
 
 static struct wasm_child wasm_children[WASM_CHILD_MAX];
 static int wasm_current_child = -1;	/* running child index, -1 = init */
+static int wasm_console_reader;		/* current child is blocked reading
+					 * the console (the prompt reader):
+					 * Ctrl-C must not terminate it -- the
+					 * line discipline discards the line. */
 static int wasm_slice_sp;		/* SP across a throw unwind */
 
 extern int wasm_engine_guarded(void (*)(void *), void *);
@@ -722,7 +728,7 @@ wasm_run_child(int32_t idx)
 	struct wasm_child *c;
 	struct proc *oldp;
 	filedesc_t *oldfd;
-	int g, oldchild, oldsp;
+	int g, oldchild, oldsp, oldreader;
 
 	if (idx < 0 || idx >= WASM_CHILD_MAX)
 		return EINVAL;
@@ -736,9 +742,11 @@ wasm_run_child(int32_t idx)
 	 * restore the outer slice's context, not clear it */
 	oldchild = wasm_current_child;
 	oldsp = wasm_slice_sp;
+	oldreader = wasm_console_reader;
 	c->c_started = 1;
 	c->c_running = 1;
 	wasm_current_child = idx;
+	wasm_console_reader = 0;	/* a fresh slice is not yet reading */
 	curlwp->l_proc = c->c_proc;
 	curlwp->l_fd = c->c_proc->p_fd;
 
@@ -754,6 +762,7 @@ wasm_run_child(int32_t idx)
 	curlwp->l_fd = oldfd;
 	curlwp->l_proc = oldp;
 	wasm_current_child = oldchild;
+	wasm_console_reader = oldreader;
 	c->c_running = 0;
 	c->c_exited = 1;
 	if (g == 0)
@@ -779,6 +788,51 @@ wasm_take_pending(void)
 		if (wasm_children[i].c_proc != NULL && !wasm_children[i].c_started)
 			return i;
 	return -1;
+}
+
+/*
+ * fg_intr: Ctrl-C arrived on the console.  The line discipline has
+ * already echoed ^C and dropped the half-typed line.  If a foreground
+ * command (not the prompt reader) is the running slice, ask it to
+ * terminate at its next syscall boundary -- the epoch model cannot
+ * preempt a slice mid-instruction, and a guest SIGINT handler cannot
+ * run (no signal delivery yet), so this is the default-action path:
+ * the command dies as if killed by SIGINT and the shell resumes.
+ */
+void	wasm_fg_intr(void);
+void
+wasm_fg_intr(void)
+{
+	struct wasm_child *c;
+
+	if (wasm_console_reader || wasm_current_child < 0)
+		return;			/* prompt reader or init: leave it */
+	c = &wasm_children[wasm_current_child];
+	if (!c->c_exited)
+		c->c_sigterm = 1;
+}
+
+/*
+ * child_sigterm: called at a guest syscall boundary.  If the running
+ * child has a pending Ctrl-C, record its terminating signal and
+ * return 1 so the caller stops the slice; the parent's wait then
+ * reports WIFSIGNALED(SIGINT).
+ */
+int	wasm_child_sigterm(void);
+int
+wasm_child_sigterm(void)
+{
+	struct wasm_child *c;
+
+	if (wasm_current_child < 0)
+		return 0;
+	c = &wasm_children[wasm_current_child];
+	if (!c->c_sigterm)
+		return 0;
+	c->c_sigterm = 0;
+	if (!c->c_exited)
+		c->c_termsig = SIGINT;
+	return 1;
 }
 
 /*
@@ -813,8 +867,9 @@ wasm_child_wait(idtype_t idtype, id_t id, int *status, register_t *rvp)
 		if (got >= 0) {
 			c = &wasm_children[got];
 			if (status != NULL)
-				*status = (int)W_EXITCODE(
-				    c->c_exitcode & 0377, 0);
+				*status = c->c_termsig != 0 ?
+				    (int)c->c_termsig :	/* WIFSIGNALED */
+				    (int)W_EXITCODE(c->c_exitcode & 0377, 0);
 			*rvp = c->c_proc->p_pid;
 			wasm_child_reap(c);
 			return 0;
@@ -879,6 +934,12 @@ wasm_user_svc(int nr, int argp)
 	/* Keep the host-backed clock's timehands fresh (see clock.c). */
 	wasm_clock_tick();
 
+	/* Ctrl-C pending: unwind the slice as if killed by SIGINT. */
+	if (wasm_child_sigterm()) {
+		wasm_engine_throw();	/* to wasm_run_child */
+		/* NOTREACHED */
+	}
+
 	/*
 	 * Each case reinterprets argp as the specific args struct;
 	 * the user side declares the identical layout.
@@ -925,8 +986,16 @@ wasm_user_svc(int nr, int argp)
 			}
 			if (error != EWOULDBLOCK || wasm_jspi == 0)
 				break;
-			wasm_host_wait(ispipe ? WASM_WAIT_CHILD :
-			    WASM_WAIT_INPUT);
+			if (ispipe) {
+				wasm_host_wait(WASM_WAIT_CHILD);
+			} else {
+				/* Blocked reading the console: this is the
+				 * prompt reader.  Ctrl-C must discard the
+				 * line, not terminate us (see fg_intr). */
+				wasm_console_reader = 1;
+				wasm_host_wait(WASM_WAIT_INPUT);
+				wasm_console_reader = 0;
+			}
 		}
 		break;
 	case SYS_write:

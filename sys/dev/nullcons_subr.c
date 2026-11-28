@@ -125,6 +125,7 @@ void	nullcnputc(dev_t, int);		/* defined below */
 int	wasm_console_input(int);
 int	wasm_console_has_input(void);
 void	wasm_console_eof(void);
+void	wasm_fg_intr(void);		/* wasm_loader.c: interrupt fg command */
 
 /*
  * Flush the buffered line into the input ring.  With addnl, append a
@@ -181,6 +182,7 @@ wasm_console_input(int c)
 		nullcnputc(NODEV, '\r');
 		nullcnputc(NODEV, '\n');
 		nullcn_llen = 0;
+		wasm_fg_intr();		/* terminate a running fg command */
 		return 1;
 	}
 

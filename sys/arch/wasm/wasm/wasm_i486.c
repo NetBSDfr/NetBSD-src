@@ -108,6 +108,7 @@ extern int wasm_child_spawn(const char *, char *const *);
 extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
 extern void wasm_clock_tick(void);
+extern int wasm_child_sigterm(void);
 
 void	*wasm_i486_load(const void *, size_t, char *const *, char *const *);
 int	wasm_i486_exec(void *);
@@ -347,6 +348,18 @@ wasm_i486_syscall(struct i486_vm *vm)
 
 	/* Keep the host-backed clock's timehands fresh (see clock.c). */
 	wasm_clock_tick();
+
+	/*
+	 * Ctrl-C pending for this child (set by the console line discipline
+	 * via wasm_fg_intr): stop the slice as if killed by SIGINT.  Checked
+	 * here, at every guest syscall boundary, because the epoch model
+	 * cannot preempt a slice mid-instruction -- a sleeping or I/O-blocked
+	 * command resumes here and dies; the shell's wait reports SIGINT.
+	 */
+	if (wasm_child_sigterm()) {
+		vm->stop = 1;
+		return;
+	}
 
 	i486_trace_nr = nr;
 	i486_trace_on = (i486_trace_budget-- > 200);

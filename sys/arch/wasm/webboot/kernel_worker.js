@@ -65,6 +65,7 @@ async function main() {
   const JSPI = typeof WebAssembly.Suspending === 'function'
     && typeof WebAssembly.promising === 'function';
   const waiters = [];
+  const sleepers = [];	// timed-sleep resolvers: woken early only by Ctrl-C
   // Suspending import for blocking svc: a returned Promise suspends
   // the wasm epoch (all frames between here and the promising
   // kernel_boot entry are wasm -- JS frames in between would trap);
@@ -130,7 +131,10 @@ async function main() {
       // Host-driven timed sleep: the kernel has no timer interrupt, so
       // clock_nanosleep suspends the epoch here for usec microseconds.
       sleep: JSPI ? new WebAssembly.Suspending(
-        (usec) => new Promise((res) => setTimeout(res, usec / 1000))) : () => {},
+        (usec) => new Promise((res) => {
+          sleepers.push(res);			// Ctrl-C can wake it early
+          setTimeout(res, usec / 1000);
+        })) : () => {},
     },
   };
 
@@ -144,9 +148,13 @@ async function main() {
   // console input from the UI thread: { in: Uint8Array }
   onmessage = ({ data }) => {
     if (!data || data.in === undefined) return;
-    for (const b of new Uint8Array(data.in))
+    let intr = false;
+    for (const b of new Uint8Array(data.in)) {
+      if (b === 0x03) intr = true;	// Ctrl-C: also wake a sleeping child
       instance.exports.wasm_console_input(b);
-    const ws = waiters.splice(0);
+    }
+    let ws = waiters.splice(0);
+    if (intr) ws = ws.concat(sleepers.splice(0));
     for (const r of ws) r();
   };
 
