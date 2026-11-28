@@ -105,6 +105,7 @@ static uint8_t nullcn_inq[NULLCN_INQ];
 static u_int nullcn_in_head;		/* host writes here */
 static u_int nullcn_in_tail;		/* reads drain from here */
 static int nullcn_eof;			/* host stdin closed: reads see EOF */
+static int nullcn_eof_pending;		/* VEOF on empty line: one read sees EOF */
 
 /*
  * Minimal canonical line discipline for the console.  nullcons has no tty
@@ -125,11 +126,36 @@ int	wasm_console_input(int);
 int	wasm_console_has_input(void);
 void	wasm_console_eof(void);
 
-int
-wasm_console_input(int c)
+/*
+ * Flush the buffered line into the input ring.  With addnl, append a
+ * newline so the reader sees a complete line; without it (VEOF on a
+ * partial line) the reader gets the bytes typed so far.
+ */
+static void
+nullcn_flush_line(int addnl)
 {
 	u_int next;
 
+	for (u_int i = 0; i < nullcn_llen; i++) {
+		next = (nullcn_in_head + 1) % NULLCN_INQ;
+		if (next == nullcn_in_tail)
+			break;			/* ring full: truncate */
+		nullcn_inq[nullcn_in_head] = nullcn_line[i];
+		nullcn_in_head = next;
+	}
+	nullcn_llen = 0;
+	if (addnl) {
+		next = (nullcn_in_head + 1) % NULLCN_INQ;
+		if (next != nullcn_in_tail) {
+			nullcn_inq[nullcn_in_head] = '\n';
+			nullcn_in_head = next;
+		}
+	}
+}
+
+int
+wasm_console_input(int c)
+{
 	if (c == '\r')
 		c = '\n';			/* ICRNL: Enter sends \r */
 
@@ -139,19 +165,34 @@ wasm_console_input(int c)
 		 * complete, newline-terminated line. */
 		nullcnputc(NODEV, '\r');
 		nullcnputc(NODEV, '\n');
-		for (u_int i = 0; i < nullcn_llen; i++) {
-			next = (nullcn_in_head + 1) % NULLCN_INQ;
-			if (next == nullcn_in_tail)
-				break;		/* ring full: truncate */
-			nullcn_inq[nullcn_in_head] = nullcn_line[i];
-			nullcn_in_head = next;
-		}
+		nullcn_flush_line(1);
+		return 1;
+	}
+
+	if (c == 0x03) {
+		/* VINTR (Ctrl-C): echo ^C and discard the line being typed.
+		 * The half-typed line lives only in nullcn_line and has not
+		 * been handed to the reader, so discarding it is invisible to
+		 * a blocked reader -- the next line is read fresh.  (Actually
+		 * interrupting a *running* command needs SIGINT delivery to
+		 * the guest, which the wasm epoch model does not yet do.) */
+		nullcnputc(NODEV, '^');
+		nullcnputc(NODEV, 'C');
+		nullcnputc(NODEV, '\r');
+		nullcnputc(NODEV, '\n');
 		nullcn_llen = 0;
-		next = (nullcn_in_head + 1) % NULLCN_INQ;
-		if (next != nullcn_in_tail) {
-			nullcn_inq[nullcn_in_head] = '\n';
-			nullcn_in_head = next;
-		}
+		return 1;
+	}
+
+	if (c == 0x04) {
+		/* VEOF (Ctrl-D): on an empty line, make exactly one blocked
+		 * read return 0 (EOF) so shells exit; on a partial line,
+		 * flush the bytes typed so far without a newline.  Neither
+		 * echoes anything, matching a real tty. */
+		if (nullcn_llen > 0)
+			nullcn_flush_line(0);
+		else
+			nullcn_eof_pending = 1;
 		return 1;
 	}
 
@@ -200,8 +241,13 @@ nullcndev_read(dev_t dev, struct uio *uio, int flag)
 	int error;
 
 	while (uio->uio_resid > 0) {
-		if (nullcn_in_tail == nullcn_in_head)
+		if (nullcn_in_tail == nullcn_in_head) {
+			if (nullcn_eof_pending) {
+				nullcn_eof_pending = 0;
+				return 0;	/* VEOF: this read sees EOF */
+			}
 			return nullcn_eof ? 0 : EWOULDBLOCK;
+		}
 		c = nullcn_inq[nullcn_in_tail];
 		nullcn_in_tail = (nullcn_in_tail + 1) % NULLCN_INQ;
 		error = uiomove(&c, sizeof(c), uio);
