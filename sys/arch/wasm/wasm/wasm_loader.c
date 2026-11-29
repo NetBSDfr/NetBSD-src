@@ -76,6 +76,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/resourcevar.h>
 #include <sys/signalvar.h>
 #include <sys/systm.h>
+#include <sys/time.h>
 #include <sys/syscall.h>
 #include <sys/syscallargs.h>
 #include <sys/vnode.h>
@@ -1342,6 +1343,18 @@ wasm_user_svc(int nr, int argp)
 	case SYS_getsockopt:
 		error = sys_getsockopt(l, uap, &rv);
 		break;
+	/* sendmsg/recvmsg: the msghdr and its nested iovec/control pointers
+	 * are already marshalled to host addresses by the inline case in
+	 * wasm_i486_syscall; just hand it to the kernel. */
+	case SYS_sendmsg:
+		error = sys_sendmsg(l, uap, &rv);
+		break;
+	case SYS_recvmsg:
+		error = sys_recvmsg(l, uap, &rv);
+		break;
+	case SYS_flock:
+		error = sys_flock(l, uap, &rv);
+		break;
 	case SYS_socketpair:
 		error = sys_socketpair(l, uap, &rv);
 		break;
@@ -1354,6 +1367,49 @@ wasm_user_svc(int nr, int argp)
 	case SYS___getvfsstat90:
 		error = sys___getvfsstat90(l, uap, &rv);
 		break;
+	case SYS_poll: {
+		/*
+		 * Blocking poll: the epoch model cannot cv_sleep in-kernel
+		 * (no runnable LWP wakes the slice), so probe non-blocking
+		 * and, on no events, suspend in the host so it can run other
+		 * pending processes (a peer that would make an fd ready),
+		 * then retry -- the same shape as the SYS_read pipe path.
+		 * A finite timeout gets a monotonic deadline; -1 waits
+		 * forever.  tmux's libevent uses this after kqueue probing.
+		 */
+		struct sys_poll_args la = *(const struct sys_poll_args *)uap;
+		int to = SCARG(&la, timeout);
+		struct timespec deadline, nowts;
+		int have_deadline = 0;
+
+		if (to > 0) {
+			getnanouptime(&deadline);
+			deadline.tv_sec += to / 1000;
+			deadline.tv_nsec += (long)(to % 1000) * 1000000L;
+			if (deadline.tv_nsec >= 1000000000L) {
+				deadline.tv_sec++;
+				deadline.tv_nsec -= 1000000000L;
+			}
+			have_deadline = 1;
+		}
+		for (;;) {
+			SCARG(&la, timeout) = 0;	/* non-blocking probe */
+			error = sys_poll(l, &la, &rv);
+			if (error != 0 || rv != 0 || to == 0 || wasm_jspi == 0)
+				break;
+			if (have_deadline) {
+				getnanouptime(&nowts);
+				if (nowts.tv_sec > deadline.tv_sec ||
+				    (nowts.tv_sec == deadline.tv_sec &&
+				     nowts.tv_nsec >= deadline.tv_nsec)) {
+					rv = 0;	/* timed out, no events */
+					break;
+				}
+			}
+			wasm_host_wait(WASM_WAIT_CHILD);
+		}
+		break;
+	}
 	case SYS_exit:
 		if (wasm_current_child >= 0) {
 			struct wasm_child *c = &wasm_children[wasm_current_child];

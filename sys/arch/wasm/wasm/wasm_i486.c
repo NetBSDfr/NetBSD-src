@@ -83,6 +83,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/lwp.h>
 #include <sys/module.h>
 #include <sys/uio.h>
+#include <sys/socket.h>
 #include <sys/vnode.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
@@ -242,6 +243,7 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS_socketpair]	= I486_PTR(3),
 	[SYS_pipe2]		= I486_PTR(0),
 	[SYS___getvfsstat90]	= I486_PTR(0),
+	[SYS_poll]		= I486_PTR(0),
 };
 
 static int i486_trace_nr;
@@ -480,6 +482,58 @@ wasm_console_set_winsize(int cols, int rows)
 		i486_tty_cols = (uint32_t)cols;
 	if (rows >= 1 && rows <= 4096)
 		i486_tty_rows = (uint32_t)rows;
+	return 0;
+}
+
+/*
+ * Translate a guest struct msghdr's nested pointers (address, iovec array
+ * and each buffer, control data) to host addresses so the kernel's
+ * sendmsg/recvmsg -- which copyin/copyout through identity memcpy -- read
+ * and write the right memory.  The msghdr and its iovec array are copied
+ * into caller-provided kernel locals so the guest's struct is left intact.
+ * Returns 0 or an errno.
+ */
+static int
+i486_msghdr_to_host(struct i486_vm *vm, uint32_t gva, struct msghdr *out,
+    struct iovec *iovbuf, int iovcap)
+{
+	struct msghdr *gm = (struct msghdr *)i486_h(&vm->m, gva);
+	struct iovec *giov;
+	int i;
+
+	if (gm == NULL)
+		return EFAULT;
+	*out = *gm;
+	if (out->msg_name != NULL) {
+		out->msg_name = i486_h(&vm->m,
+		    (uint32_t)(uintptr_t)out->msg_name);
+		if (out->msg_name == NULL)
+			return EFAULT;
+	}
+	if (out->msg_control != NULL) {
+		out->msg_control = i486_h(&vm->m,
+		    (uint32_t)(uintptr_t)out->msg_control);
+		if (out->msg_control == NULL)
+			return EFAULT;
+	}
+	if (out->msg_iov != NULL && out->msg_iovlen > 0) {
+		if (out->msg_iovlen > iovcap)
+			return EINVAL;
+		giov = (struct iovec *)i486_h(&vm->m,
+		    (uint32_t)(uintptr_t)out->msg_iov);
+		if (giov == NULL)
+			return EFAULT;
+		for (i = 0; i < out->msg_iovlen; i++) {
+			iovbuf[i] = giov[i];
+			if (iovbuf[i].iov_base != NULL) {
+				iovbuf[i].iov_base = i486_h(&vm->m,
+				    (uint32_t)(uintptr_t)iovbuf[i].iov_base);
+				if (iovbuf[i].iov_base == NULL)
+					return EFAULT;
+			}
+		}
+		out->msg_iov = iovbuf;
+	}
 	return 0;
 }
 
@@ -990,10 +1044,46 @@ wasm_i486_syscall(struct i486_vm *vm)
 		wasm_i486_ret(vm, rv);
 		return;
 	}
+	case SYS_sendmsg: case SYS_recvmsg: {
+		/*
+		 * sendmsg/recvmsg carry nested guest pointers (msghdr ->
+		 * iovec[] -> buffers, plus control data) that the top-level
+		 * ptrmask cannot reach, so translate them here (where i486_h
+		 * lives) before handing the marshalled msghdr to the kernel.
+		 * recvmsg copies the kernel's output fields back to the guest.
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		struct msghdr mh;
+		struct iovec iovbuf[64];
+		struct msghdr *gm;
+		int e;
+
+		if (w == NULL)
+			goto efault;
+		e = i486_msghdr_to_host(vm, w[1], &mh, iovbuf,
+			    (int)__arraycount(iovbuf));
+		if (e != 0) {
+			wasm_i486_ret(vm, -e);
+			return;
+		}
+		args[0] = w[0];
+		args[1] = (uint32_t)(uintptr_t)&mh;
+		args[2] = w[2];
+		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (nr == SYS_recvmsg && rv >= 0) {
+			gm = (struct msghdr *)i486_h(&vm->m, w[1]);
+			if (gm != NULL) {
+				gm->msg_namelen = mh.msg_namelen;
+				gm->msg_controllen = mh.msg_controllen;
+				gm->msg_flags = mh.msg_flags;
+			}
+		}
+		wasm_i486_ret(vm, rv);
+		return;
+	}
 	default:
 		break;
 	}
-
 	mask = (nr >= 0 && nr <= 512) ? i486_ptrmask[nr] : 0;
 	if (mask == 0) {
 		uint8_t *sp = i486_h(&vm->m, esp);
