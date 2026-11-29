@@ -31,6 +31,11 @@ enum { R_EAX, R_ECX, R_EDX, R_EBX, R_ESP, R_EBP, R_ESI, R_EDI };
 #define	I486_ZF		0x0040u
 #define	I486_OF		0x0800u
 
+/* Sentinel return address for a synchronously delivered signal handler:
+ * the handler's ret lands here and i486_run restores the saved context.
+ * Chosen well outside any guest region (0x08048000 + 28 MB). */
+#define	I486_SIGRET	0xdead0000u
+
 struct i486_mem {
 	uint8_t *hbase;		/* host pointer of guest VA vbase */
 	uintptr_t vbase;	/* guest VA of region start */
@@ -81,6 +86,19 @@ struct i486_vm {
 	uint32_t img_end;	/* page-aligned end of loaded image (gva) */
 	uint32_t mmap_cur;	/* bump pointer for anonymous mmap (gva) */
 	uint32_t mmap_end;	/* stack guard for the bump allocator */
+
+	/*
+	 * Signal delivery (epoch model).  There is no asynchronous
+	 * signal: when a child exits, the parent's sigsuspend() call
+	 * synchronously invokes the installed SIGCHLD handler so the
+	 * shell's job state is updated and its wait loop can finish.
+	 * sig_handler[] holds per-signo handler addresses (0 = default/
+	 * none); sig_save holds the context interrupted at delivery and
+	 * sig_return_eip the sentinel address the handler returns to.
+	 */
+	uint32_t sig_handler[32];
+	struct i486_state sig_save;
+	uint32_t sig_return_eip;
 
 	/*
 	 * x87 FPU state, double-backed: ST(i) = fpreg[(fptop + i) & 7].

@@ -835,6 +835,55 @@ wasm_take_pending(void)
 }
 
 /*
+ * wasm_child_run_pending: run every never-started child of the current
+ * proc as a nested slice.  Serves the guest sigsuspend(2): the epoch
+ * model has no signal delivery, so a shell that blocks SIGCHLD, forks,
+ * then sigsuspends to await the child would spin forever on a syscall
+ * that can never be interrupted.  Executing the pending children here
+ * (the same nested run wait4 uses) lets the shell's following waitpid
+ * reap them; sigsuspend then returns EINTR as if SIGCHLD had landed.
+ */
+void	wasm_child_run_pending(void);
+void
+wasm_child_run_pending(void)
+{
+	struct wasm_child *c;
+	int i;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		c = &wasm_children[i];
+		if (c->c_proc == NULL || c->c_started)
+			continue;
+		if (c->c_parent != curlwp->l_proc->p_pid)
+			continue;
+		wasm_run_child(i);
+	}
+}
+
+/*
+ * wasm_child_exited_count: number of this proc's children that have
+ * exited but not yet been reaped.  The sigsuspend service uses it to
+ * decide whether a SIGCHLD is owed to the caller.
+ */
+int	wasm_child_exited_count(void);
+int
+wasm_child_exited_count(void)
+{
+	struct wasm_child *c;
+	int i, n = 0;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		c = &wasm_children[i];
+		if (c->c_proc == NULL || !c->c_exited)
+			continue;
+		if (c->c_parent != curlwp->l_proc->p_pid)
+			continue;
+		n++;
+	}
+	return n;
+}
+
+/*
  * fg_intr: Ctrl-C arrived on the console.  The line discipline has
  * already echoed ^C and dropped the half-typed line.  If a foreground
  * command (not the prompt reader) is the running slice, ask it to

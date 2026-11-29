@@ -67,6 +67,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/param.h>
 #include <sys/types.h>
 #include <sys/errno.h>
+#include <sys/signal.h>
 #include <sys/exec_elf.h>
 #include <sys/kmem.h>
 #include <uvm/uvm_extern.h>
@@ -125,6 +126,8 @@ extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
 extern void wasm_clock_tick(void);
 extern int wasm_child_sigterm(void);
+extern void wasm_child_run_pending(void);
+extern int wasm_child_exited_count(void);
 
 void	*wasm_i486_load(const void *, size_t, char *const *, char *const *);
 int	wasm_i486_exec(void *);
@@ -247,6 +250,34 @@ wasm_i486_ret(struct i486_vm *vm, int rv)
 {
 
 	wasm_i486_ret2(vm, rv, 0);
+}
+
+/*
+ * Deliver signo to the running guest by synchronously calling its
+ * installed handler.  The epoch model has no asynchronous signal
+ * delivery, so a shell that blocks SIGCHLD, forks, then sigsuspends
+ * to await the child would otherwise spin forever: instead we save the
+ * interrupted context and jump to the handler with a cdecl frame
+ * (signo arg + sentinel return address).  When the handler returns to
+ * the sentinel, i486_run restores the saved context and reports the
+ * interrupted syscall as EINTR.  Only plain (non SA_SIGINFO) handlers
+ * are supported, which is what the shell installs.
+ */
+static void
+i486_deliver_signal(struct i486_vm *vm, int signo)
+{
+	uint32_t sp = vm->s.regs[R_ESP];
+
+	vm->sig_save = vm->s;
+	if (i486_wr32(vm, sp - 4, (uint32_t)signo) != 0 ||
+	    i486_wr32(vm, sp - 8, I486_SIGRET) != 0) {
+		/* no stack room: drop the signal, resume as EINTR */
+		wasm_i486_ret(vm, -EINTR);
+		return;
+	}
+	vm->s.regs[R_ESP] = sp - 8;
+	vm->s.eip = vm->sig_handler[signo];
+	vm->sig_return_eip = I486_SIGRET;
 }
 
 /*
@@ -526,13 +557,52 @@ wasm_i486_syscall(struct i486_vm *vm)
 		return;
 	case SYS___sigprocmask14: case SYS_compat_16___sigaction14:
 	case SYS___sigaltstack14: case SYS_getcontext:
-	case SYS_setcontext: case SYS___sigsuspend14:
+	case SYS_setcontext:
 	case SYS____lwp_park60: case SYS_compat_50__lwp_park:
 	case SYS__lwp_kill: case SYS_sysarch:
-	case SYS___sigaction_sigtramp:
 	case SYS__lwp_unpark_all:
 		wasm_i486_ret(vm, 0);
 		return;
+	case SYS___sigaction_sigtramp: {
+		/*
+		 * sigaction(sig, act, oact, tramp, tramp_size): record the
+		 * handler so a synchronously delivered SIGCHLD can call
+		 * it (see i486_deliver_signal).  Other signals are accepted
+		 * but not delivered.  act->sa_handler is the first word.
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		uint32_t sig, handler;
+
+		if (w == NULL)
+			goto efault;
+		sig = w[0];
+		if (w[1] != 0 && sig < 32 &&
+		    i486_rd32(vm, w[1], &handler) == 0)
+			vm->sig_handler[sig] =
+			    (handler > 1) ? handler : 0;	/* DFL/IGN -> none */
+		wasm_i486_ret(vm, 0);
+		return;
+	}
+	case SYS___getrusage50: {
+		/*
+		 * getrusage(who, *rusage): the synthetic procs have no
+		 * real resource accounting.  The shell's SIGCHLD handler
+		 * samples usage around waitpid and ignores failures, so
+		 * hand back a zeroed rusage rather than an error (which
+		 * would print "svc 445 unimplemented" per command).
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		uint8_t *dst;
+
+		if (w == NULL || w[1] == 0)
+			goto efault;
+		dst = i486_h(&vm->m, w[1]);
+		if (dst == NULL)
+			goto efault;
+		memset(dst, 0, 80);	/* struct rusage (i386) */
+		wasm_i486_ret(vm, 0);
+		return;
+	}
 	case SYS__lwp_getprivate:
 		wasm_i486_ret(vm, (int)vm->tls_base);
 		return;
@@ -616,6 +686,26 @@ wasm_i486_syscall(struct i486_vm *vm)
 	}
 	case SYS_fork: case SYS___vfork14: case SYS___clone:
 		wasm_i486_ret(vm, wasm_i486_fork(vm));
+		return;
+	case SYS___sigsuspend14:
+		/*
+		 * No asynchronous signals in the epoch model.  An
+		 * interactive shell blocks SIGCHLD, forks a command, then
+		 * sigsuspends to await it.  Run this proc's pending
+		 * children (nested, as wait4 does) so the command
+		 * executes; if one has exited and the shell installed a
+		 * SIGCHLD handler, deliver it now so the handler reaps the
+		 * child and updates the shell's job state (its wait loop
+		 * only ends when the handler does).  Otherwise report
+		 * EINTR as if a signal had interrupted the sleep.
+		 */
+		wasm_child_run_pending();
+		if (vm->sig_handler[SIGCHLD] != 0 &&
+		    wasm_child_exited_count() > 0) {
+			i486_deliver_signal(vm, SIGCHLD);
+			return;
+		}
+		wasm_i486_ret(vm, -EINTR);
 		return;
 	case SYS_execve: {
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
@@ -1215,6 +1305,10 @@ wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
 	t->vm.fptop = 0;		/* fresh x87 state for the new image */
 	t->vm.fpsw = 0;
 	t->vm.fpcw = 0x037f;
+	/* exec resets signal handlers to default and clears any pending
+	 * synchronous delivery from the old image */
+	memset(t->vm.sig_handler, 0, sizeof(t->vm.sig_handler));
+	t->vm.sig_return_eip = 0;
 	error = i486_setup(t, image, size, argv, envp);
 	if (error != 0)
 		return -error;

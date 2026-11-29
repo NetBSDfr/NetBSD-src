@@ -1252,6 +1252,19 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 
 		if (vm->stop)
 			return I486_OK;
+		/*
+		 * A synchronously delivered signal handler returned to
+		 * the sentinel: restore the context interrupted at
+		 * delivery and report the interrupted syscall (sigsuspend)
+		 * as failed with EINTR, as a real signal return does.
+		 */
+		if (vm->sig_return_eip != 0 && s->eip == vm->sig_return_eip) {
+			vm->sig_return_eip = 0;
+			vm->s = vm->sig_save;
+			s->regs[R_EAX] = 4;	/* EINTR */
+			s->eflags |= I486_CF;
+			continue;
+		}
 		if (vm->dbg_steps > 0) {
 			vm->dbg_steps--;
 			printf("ST %08x esp=%08x eax=%08x ebx=%08x\n",
