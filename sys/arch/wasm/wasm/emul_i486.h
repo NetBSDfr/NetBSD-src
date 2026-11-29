@@ -23,6 +23,8 @@
 enum { R_EAX, R_ECX, R_EDX, R_EBX, R_ESP, R_EBP, R_ESI, R_EDI };
 
 #define	I486_CF		0x0001u
+#define	I486_PF		0x0004u
+#define	I486_AF		0x0010u
 #define	I486_DF		0x0400u
 #define	I486_IF		0x0200u
 #define	I486_SF		0x0080u
@@ -79,6 +81,19 @@ struct i486_vm {
 	uint32_t img_end;	/* page-aligned end of loaded image (gva) */
 	uint32_t mmap_cur;	/* bump pointer for anonymous mmap (gva) */
 	uint32_t mmap_end;	/* stack guard for the bump allocator */
+
+	/*
+	 * x87 FPU state, double-backed: ST(i) = fpreg[(fptop + i) & 7].
+	 * wasm32 has no 80-bit long double, so extended-precision values
+	 * are rounded to double on load and widened on store; this is
+	 * enough to run stock i386 libm and shell math.  fpsw holds the
+	 * condition codes (C0 bit8, C2 bit10, C3 bit14); the top-of-stack
+	 * field (bits 11-13) is filled from fptop when FSTSW stores it.
+	 */
+	double	 fpreg[8];
+	int	 fptop;		/* top-of-stack index 0..7 */
+	uint16_t fpsw;
+	uint16_t fpcw;		/* control word (default 0x037f) */
 };
 
 uint8_t *i486_h(struct i486_mem *m, uint32_t va);	/* NULL if OOB */

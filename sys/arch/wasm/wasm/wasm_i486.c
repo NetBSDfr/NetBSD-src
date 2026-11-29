@@ -536,8 +536,20 @@ wasm_i486_syscall(struct i486_vm *vm)
 			memcpy(p + 40, &tios[8], 4);	/* ospeed */
 			break;
 		case 0x40047477u:		/* TIOCGPGRP */
+			/*
+			 * The null console has no real foreground process
+			 * group: TIOCSCTTY/TIOCSPGRP are faked no-ops above,
+			 * so the tty driver never tracks one.  Report the
+			 * caller's own group.  sh(1) records this as
+			 * initialpgrp when job control starts and restores it
+			 * with setpgid(0, initialpgrp) on exit; the old fixed
+			 * stub value (2) named a pgrp that does not exist, so
+			 * the restore failed EPERM ("Cannot set process
+			 * group").  The caller's group always exists, so the
+			 * restore succeeds and the shell exits cleanly.
+			 */
 			if (p != NULL) {
-				uint32_t pg = 2;
+				uint32_t pg = curlwp->l_proc->p_pgid;
 				memcpy(p, &pg, 4);
 			}
 			break;
@@ -1044,6 +1056,7 @@ wasm_i486_load(const void *image, size_t size, char *const *argv,
 	t->vm.m.vbase = I486_GUEST_BASE;
 	t->vm.m.size = I486_REGION_SIZE;
 	t->vm.syscall = wasm_i486_syscall;
+	t->vm.fpcw = 0x037f;		/* x87 control word (zalloc zeroes the rest) */
 
 	if (i486_setup(t, image, size, argv, envp) != 0) {
 		kmem_free(region, I486_REGION_SIZE);
@@ -1078,6 +1091,9 @@ wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
 	t->vm.tls_base = 0;
 	t->vm.seg = 0;
 	t->vm.dbg_steps = 0;
+	t->vm.fptop = 0;		/* fresh x87 state for the new image */
+	t->vm.fpsw = 0;
+	t->vm.fpcw = 0x037f;
 	error = i486_setup(t, image, size, argv, envp);
 	if (error != 0)
 		return -error;

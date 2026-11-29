@@ -293,8 +293,8 @@ cond_taken(struct i486_vm *vm, int cc)
 	case 0x7: return !cf && !zf;	/* A */
 	case 0x8: return sf;		/* S */
 	case 0x9: return !sf;		/* NS */
-	case 0xA: return 0;		/* P (PF untracked) */
-	case 0xB: return 1;		/* NP */
+	case 0xA: return !!(f & I486_PF);	/* P */
+	case 0xB: return !(f & I486_PF);	/* NP */
 	case 0xC: return sf != of;	/* L */
 	case 0xD: return sf == of;	/* GE */
 	case 0xE: return zf || sf != of;	/* LE */
@@ -658,6 +658,587 @@ string_step(struct i486_vm *vm, int op, int sz, int step)
 	return 0;
 }
 
+/*
+ * x87 FPU emulation, double-backed: ST(i) = fpreg[(fptop + i) & 7].
+ * wasm32 has no 80-bit long double, so extended values are rounded to
+ * double on load and widened on store -- enough to run stock i386 libm
+ * and shell math.  Implements the common subset: loads/stores (float,
+ * double, extended, integer), arithmetic, comparisons (incl. FCOMI ->
+ * EFLAGS), stack ops, constants, and control/status.  Rare environment
+ * ops (FLDENV/FSTENV/FNSAVE/FRSTOR) are accepted as no-ops.
+ */
+#define	FPT(v, i)	((v)->fpreg[((v)->fptop + (i)) & 7])
+
+/* round-to-nearest-even (default x87 rounding) for FIST/FISTP */
+static double
+fp_rint(double d)
+{
+	const double magic = 6755399441055744.0;	/* 1.5 * 2^52 */
+
+	if (d > -4503599627370496.0 && d < 4503599627370496.0)
+		return (d + magic) - magic;
+	return d;
+}
+
+static double
+fp_pow2(int k)
+{
+	union { double d; uint64_t u; } x;
+
+	if (k >= 1024)
+		x.u = 0x7ff0000000000000ULL;		/* +inf */
+	else if (k < -1074)
+		x.u = 0;
+	else if (k >= -1022)
+		x.u = (uint64_t)(k + 1023) << 52;
+	else
+		x.u = 1ULL << (k + 1074);		/* subnormal */
+	return x.d;
+}
+
+/* status word as seen by FSTSW: condition codes + top-of-stack field */
+static uint16_t
+fp_sw(struct i486_vm *vm)
+{
+
+	return (uint16_t)((vm->fpsw & ~0xE000u) | ((vm->fptop & 7) << 11));
+}
+
+/* load a guest float/double/extended/integer as a double */
+static int
+fp_load(struct i486_vm *vm, uint32_t va, int kind, double *out)
+{
+	uint8_t *p = i486_h(&vm->m, va);
+	uint64_t mant = 0, u64 = 0;
+	uint32_t u = 0;
+	int i, sz, sign, exp;
+
+	switch (kind) {
+	case 0: sz = 4; break;		/* float */
+	case 1: sz = 8; break;		/* double */
+	case 2: sz = 10; break;		/* extended */
+	case 3: sz = 2; break;		/* int16 */
+	case 4: sz = 4; break;		/* int32 */
+	case 5: sz = 8; break;		/* int64 */
+	default: return -1;
+	}
+	if (p == NULL || (uint32_t)(va - vm->m.vbase) + sz > vm->m.size) {
+		vm->fault_va = va;
+		return -1;
+	}
+	switch (kind) {
+	case 0:
+		for (i = 0; i < 4; i++)
+			u |= (uint32_t)p[i] << (8 * i);
+		{ union { float f; uint32_t u; } x; x.u = u; *out = x.f; }
+		break;
+	case 1:
+		for (i = 0; i < 8; i++)
+			u64 |= (uint64_t)p[i] << (8 * i);
+		{ union { double d; uint64_t u; } x; x.u = u64; *out = x.d; }
+		break;
+	case 2:
+		for (i = 0; i < 8; i++)
+			mant |= (uint64_t)p[i] << (8 * i);
+		exp = p[8] | (p[9] << 8);
+		sign = (exp >> 15) & 1;
+		exp &= 0x7fff;
+		if (exp == 0 && mant == 0)
+			*out = 0.0;
+		else if (exp == 0x7fff) {
+			union { double d; uint64_t u; } x;
+			x.u = (mant & 0x8000000000000000ULL) ?
+			    0x7ff8000000000000ULL : 0x7ff0000000000000ULL;
+			*out = sign ? -x.d : x.d;
+		} else
+			*out = (double)mant * fp_pow2(exp - 16383 - 63) *
+			    (sign ? -1.0 : 1.0);
+		break;
+	case 3:
+		*out = (double)(int16_t)(p[0] | (p[1] << 8));
+		break;
+	case 4:
+		*out = (double)(int32_t)(p[0] | p[1] << 8 | p[2] << 16 |
+		    (uint32_t)p[3] << 24);
+		break;
+	case 5: {
+		uint64_t q = 0;
+		for (i = 0; i < 8; i++)
+			q |= (uint64_t)p[i] << (8 * i);
+		*out = (double)(int64_t)q;
+		break;
+	}
+	}
+	return 0;
+}
+
+/* store a double to guest memory as float/double/extended/integer */
+static int
+fp_store(struct i486_vm *vm, uint32_t va, int kind, double d)
+{
+	uint8_t *p = i486_h(&vm->m, va);
+	union { double d; uint64_t u; } du;
+	union { float f; uint32_t u; } fu;
+	int i, sz, sign, be, e, exp;
+	uint64_t frac, mant, m;
+
+	switch (kind) {
+	case 0: sz = 4; break;
+	case 1: sz = 8; break;
+	case 2: sz = 10; break;
+	case 3: sz = 2; break;
+	case 4: sz = 4; break;
+	case 5: sz = 8; break;
+	default: return -1;
+	}
+	if (p == NULL || (uint32_t)(va - vm->m.vbase) + sz > vm->m.size) {
+		vm->fault_va = va;
+		return -1;
+	}
+	switch (kind) {
+	case 0:
+		fu.f = (float)d;
+		for (i = 0; i < 4; i++)
+			p[i] = fu.u >> (8 * i);
+		break;
+	case 1:
+		du.d = d;
+		for (i = 0; i < 8; i++)
+			p[i] = du.u >> (8 * i);
+		break;
+	case 2:
+		du.d = d;
+		sign = (du.u >> 63) & 1;
+		be = (du.u >> 52) & 0x7ff;
+		frac = du.u & 0xfffffffffffffULL;
+		if (be == 0x7ff) {
+			exp = 0x7fff;
+			mant = frac ? 0xc000000000000000ULL :
+			    0x8000000000000000ULL;
+		} else if (be == 0 && frac == 0) {
+			exp = 0;
+			mant = 0;
+		} else {
+			e = (be == 0) ? -1074 : be - 1023;
+			m = (be == 0) ? frac : (frac | (1ULL << 52));
+			mant = m << 11;		/* integer bit -> bit 63 */
+			exp = e + 16383;
+		}
+		if (sign)
+			exp |= 0x8000;
+		for (i = 0; i < 8; i++)
+			p[i] = mant >> (8 * i);
+		p[8] = exp & 0xff;
+		p[9] = (exp >> 8) & 0xff;
+		break;
+	case 3: {
+		int32_t h = (int32_t)fp_rint(d);
+		p[0] = h & 0xff;
+		p[1] = (h >> 8) & 0xff;
+		break;
+	}
+	case 4: {
+		int32_t w = (int32_t)fp_rint(d);
+		for (i = 0; i < 4; i++)
+			p[i] = w >> (8 * i);
+		break;
+	}
+	case 5: {
+		int64_t q = (int64_t)fp_rint(d);
+		for (i = 0; i < 8; i++)
+			p[i] = (uint64_t)q >> (8 * i);
+		break;
+	}
+	}
+	return 0;
+}
+
+/* set fpsw condition codes for a vs b; pop = number of ST to pop */
+static void
+fp_cmp(struct i486_vm *vm, double a, double b, int pop)
+{
+	int c0, c2, c3;
+
+	if (a != a || b != b) {
+		c3 = c2 = c0 = 1;		/* unordered */
+	} else if (a > b) {
+		c3 = c2 = c0 = 0;
+	} else if (a < b) {
+		c3 = c2 = 0; c0 = 1;
+	} else {
+		c3 = 1; c2 = c0 = 0;
+	}
+	vm->fpsw = (uint16_t)((vm->fpsw & ~((1u << 8) | (1u << 10) |
+	    (1u << 14))) | (c0 << 8) | (c2 << 10) | (c3 << 14));
+	if (pop)
+		vm->fptop = (vm->fptop + pop) & 7;
+}
+
+/* FCOMI/FUCOMI: set EFLAGS ZF/CF from a vs b (PF untracked) */
+static void
+fp_cmpi(struct i486_vm *vm, double a, double b, int pop)
+{
+	uint32_t f = vm->s.eflags & ~(I486_ZF | I486_CF);
+
+	if (a != a || b != b)
+		f |= I486_ZF | I486_CF;
+	else if (a < b)
+		f |= I486_CF;
+	else if (a == b)
+		f |= I486_ZF;
+	vm->s.eflags = f;
+	if (pop)
+		vm->fptop = (vm->fptop + pop) & 7;
+}
+
+/* ST(0) <op> b; op: 0 add 1 mul 2 com 3 comp 4 sub 5 subr 6 div 7 divr */
+static void
+fp_arith(struct i486_vm *vm, int op, double b, int pop)
+{
+	double a = FPT(vm, 0);
+
+	switch (op) {
+	case 0: FPT(vm, 0) = a + b; break;
+	case 1: FPT(vm, 0) = a * b; break;
+	case 2: fp_cmp(vm, a, b, 0); return;
+	case 3: fp_cmp(vm, a, b, 1); return;
+	case 4: FPT(vm, 0) = a - b; break;
+	case 5: FPT(vm, 0) = b - a; break;
+	case 6: FPT(vm, 0) = a / b; break;
+	case 7: FPT(vm, 0) = b / a; break;
+	}
+	if (pop)
+		vm->fptop = (vm->fptop + pop) & 7;
+}
+
+static void
+fp_init(struct i486_vm *vm)
+{
+
+	vm->fptop = 0;
+	vm->fpsw = 0;
+	vm->fpcw = 0x037f;
+}
+
+static int
+fpu_exec(struct i486_vm *vm, int op)
+{
+	struct rm rm;
+	int oo = op & 7;		/* 0..7 -> D8..DF */
+	int reg, rmf, kind, aop;
+	double v;
+
+	if (decode_modrm(vm, &rm))
+		return -1;
+	reg = rm.reg;
+	rmf = rm.rmreg;
+
+	if (rm.isreg) {
+		/* register form: dispatch on (opcode, modrm.reg, modrm.rm) */
+		switch (oo) {
+		case 0:			/* D8: ST(0) op ST(rmf) */
+			fp_arith(vm, reg, FPT(vm, rmf), reg == 3);
+			return 0;
+		case 1:			/* D9 */
+			switch (reg) {
+			case 0:		/* FLD ST(rmf) */
+				v = FPT(vm, rmf);
+				vm->fptop = (vm->fptop - 1) & 7;
+				FPT(vm, 0) = v;
+				break;
+			case 1:		/* FXCH ST(rmf) */
+				v = FPT(vm, 0);
+				FPT(vm, 0) = FPT(vm, rmf);
+				FPT(vm, rmf) = v;
+				break;
+			case 4:
+				switch (rmf) {
+				case 0:		/* FNSTSW AX */
+					vm->s.regs[R_EAX] =
+					    (vm->s.regs[R_EAX] & ~0xffffu) |
+					    fp_sw(vm);
+					break;
+				case 2:		vm->fptop = (vm->fptop + 1) & 7; break;
+				case 3:		vm->fptop = (vm->fptop - 1) & 7; break;
+				case 6:		fp_cmp(vm, FPT(vm, 0), FPT(vm, rmf), 0); break;
+				case 7:		fp_cmp(vm, FPT(vm, 0), FPT(vm, rmf), 1); break;
+				default: break;	/* FDISI/FENI/FFREE: no-op */
+				}
+				break;
+			case 5:		/* constants */
+				vm->fptop = (vm->fptop - 1) & 7;
+				switch (rmf) {
+				case 0: FPT(vm, 0) = 1.0; break;
+				case 1: FPT(vm, 0) = 3.32192809488736234787; break;
+				case 2: FPT(vm, 0) = 1.4426950408889634074; break;
+				case 3: FPT(vm, 0) = 3.14159265358979323846; break;
+				case 4: FPT(vm, 0) = 0.30102999566398119521; break;
+				case 5: FPT(vm, 0) = 0.69314718055994530942; break;
+				case 6: FPT(vm, 0) = 0.0; break;
+				default: FPT(vm, 0) = 0.0; break;
+				}
+				break;
+			case 6:
+				switch (rmf) {
+				case 0:		/* FCHS */
+					FPT(vm, 0) = -FPT(vm, 0);
+					break;
+				case 1:		/* FABS */
+					if (FPT(vm, 0) < 0)
+						FPT(vm, 0) = -FPT(vm, 0);
+					break;
+				case 4:		/* FTST: ST(0) vs 1.0 */
+					fp_cmp(vm, FPT(vm, 0), 1.0, 0);
+					break;
+				case 5:		/* FXAM: report valid */
+					vm->fpsw &= ~((1u<<8)|(1u<<9)|
+					    (1u<<10)|(1u<<14));
+					break;
+				default: break;
+				}
+				break;
+			default: break;
+			}
+			return 0;
+		case 2:			/* DA: FCOMI ST(0),ST(rmf) */
+			if (reg == 0)
+				fp_cmpi(vm, FPT(vm, 0), FPT(vm, rmf), 0);
+			return 0;
+		case 3:			/* DB: FCOMI/FUCOMI, FNINIT/FNCLEX */
+			if (reg == 6)
+				fp_cmpi(vm, FPT(vm, 0), FPT(vm, rmf), 0);
+			else if (reg == 7)
+				fp_cmpi(vm, FPT(vm, 0), FPT(vm, rmf), 1);
+			else if (reg == 4 && rmf == 3)
+				fp_init(vm);		/* FNINIT */
+			else if (reg == 4 && rmf == 2)
+				vm->fpsw &= ~0x3f;	/* FNCLEX */
+			return 0;
+		case 4:			/* DC: reverse arith ST(rmf),ST(0) */
+			v = FPT(vm, rmf);
+			switch (reg) {
+			case 1: FPT(vm, rmf) = v * FPT(vm, 0); break;
+			case 2: fp_cmp(vm, v, FPT(vm, 0), 1); break;
+			case 3: fp_cmp(vm, v, FPT(vm, 0), 0); break;
+			case 4: FPT(vm, rmf) = FPT(vm, 0) - v; break;
+			case 5: FPT(vm, rmf) = v - FPT(vm, 0); break;
+			case 6: FPT(vm, rmf) = FPT(vm, 0) / v; break;
+			case 7: FPT(vm, rmf) = v / FPT(vm, 0); break;
+			default: break;
+			}
+			return 0;
+		case 5:			/* DD: FST/FSTP ST(rmf), FINIT */
+			switch (reg) {
+			case 0:		FPT(vm, rmf) = FPT(vm, 0); break;
+			case 2:		FPT(vm, rmf) = FPT(vm, 0);
+					vm->fptop = (vm->fptop + 1) & 7; break;
+			case 4:
+				if (rmf <= 1)
+					fp_init(vm);	/* FINIT/FNINIT */
+				else if (rmf <= 3)
+					vm->fpsw &= ~0x3f;	/* FCLEX */
+				else if (rmf == 4)
+					vm->fptop = (vm->fptop + 1) & 7;
+				else if (rmf == 5)
+					vm->fptop = (vm->fptop - 1) & 7;
+				break;
+			default: break;
+			}
+			return 0;
+		case 6:			/* DE: arith with pop ST(rmf),ST(0) */
+			v = FPT(vm, rmf);
+			switch (reg) {
+			case 0: FPT(vm, rmf) = v + FPT(vm, 0);
+				vm->fptop = (vm->fptop + 1) & 7; break;
+			case 1: FPT(vm, rmf) = v * FPT(vm, 0);
+				vm->fptop = (vm->fptop + 1) & 7; break;
+			case 2: case 3:		/* FCOMPP */
+				fp_cmp(vm, FPT(vm, 0), v, 2); break;
+			case 4: FPT(vm, rmf) = FPT(vm, 0) - v;
+				vm->fptop = (vm->fptop + 1) & 7; break;
+			case 5: FPT(vm, rmf) = v - FPT(vm, 0);
+				vm->fptop = (vm->fptop + 1) & 7; break;
+			case 6: FPT(vm, rmf) = FPT(vm, 0) / v;
+				vm->fptop = (vm->fptop + 1) & 7; break;
+			case 7: FPT(vm, rmf) = v / FPT(vm, 0);
+				vm->fptop = (vm->fptop + 1) & 7; break;
+			default: break;
+			}
+			return 0;
+		case 7:			/* DF: FSTSW AX, FUCOMPP */
+			if (reg == 4 && rmf == 0)
+				vm->s.regs[R_EAX] =
+				    (vm->s.regs[R_EAX] & ~0xffffu) | fp_sw(vm);
+			else if (reg == 4 && rmf == 1)
+				fp_cmp(vm, FPT(vm, 0), FPT(vm, 1), 2);
+			return 0;
+		}
+		return 0;
+	}
+
+	/* memory form: dispatch on (opcode, modrm.reg) */
+	switch (oo) {
+	case 0:			/* D8: float arith with ST(0) */
+		if (fp_load(vm, rm.va, 0, &v))
+			return -1;
+		fp_arith(vm, reg, v, reg == 3);
+		return 0;
+	case 1:			/* D9: FLD f32/ext, FLDCW/FNSTCW, env */
+		switch (reg) {
+		case 0:
+			if (fp_load(vm, rm.va, 0, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+			break;
+		case 2:
+			if (fp_load(vm, rm.va, 2, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+			break;
+		case 5: {		/* FLDCW m16 */
+			uint8_t *p = i486_h(&vm->m, rm.va);
+			if (p == NULL)
+				return -1;
+			vm->fpcw = p[0] | (p[1] << 8);
+			break;
+		}
+		case 7:			/* FNSTCW m16 */
+			if (fp_store(vm, rm.va, 3,
+			    (double)(vm->fpcw ? vm->fpcw : 0x037f)))
+				return -1;
+			break;
+		default: break;		/* FLDENV/FSTENV: no-op */
+		}
+		return 0;
+	case 2:			/* DA: integer mem arith (rare) / FILD */
+		if (reg == 0) {		/* FILD m32 */
+			if (fp_load(vm, rm.va, 4, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+		} else if (reg == 1 || reg == 3) {	/* FISTP m32 */
+			if (fp_store(vm, rm.va, 4, FPT(vm, 0)))
+				return -1;
+			vm->fptop = (vm->fptop + 1) & 7;
+		} else if (reg == 2) {	/* FIST m32 */
+			if (fp_store(vm, rm.va, 4, FPT(vm, 0)))
+				return -1;
+		} else if (reg == 4) {	/* FILD m16 */
+			if (fp_load(vm, rm.va, 3, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+		} else if (reg == 6) {	/* FISTP m16 */
+			if (fp_store(vm, rm.va, 3, FPT(vm, 0)))
+				return -1;
+			vm->fptop = (vm->fptop + 1) & 7;
+		} else if (reg == 7) {	/* FIST m16 */
+			if (fp_store(vm, rm.va, 3, FPT(vm, 0)))
+				return -1;
+		}
+		return 0;
+	case 3:			/* DB: FLD/FSTP ext, FILD/FISTP i64 */
+		switch (reg) {
+		case 0:
+			if (fp_load(vm, rm.va, 2, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+			break;
+		case 1: case 3:		/* FSTP m80 */
+			if (fp_store(vm, rm.va, 2, FPT(vm, 0)))
+				return -1;
+			vm->fptop = (vm->fptop + 1) & 7;
+			break;
+		case 2:			/* FST m80 */
+			if (fp_store(vm, rm.va, 2, FPT(vm, 0)))
+				return -1;
+			break;
+		case 4:			/* FILD m64 */
+			if (fp_load(vm, rm.va, 5, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+			break;
+		case 5: case 7:		/* FISTP m64 */
+			if (fp_store(vm, rm.va, 5, FPT(vm, 0)))
+				return -1;
+			vm->fptop = (vm->fptop + 1) & 7;
+			break;
+		default: break;
+		}
+		return 0;
+	case 4:			/* DC: double arith with ST(0) */
+		if (fp_load(vm, rm.va, 1, &v))
+			return -1;
+		fp_arith(vm, reg, v, reg == 3);
+		return 0;
+	case 5:			/* DD: FLD/FST/FSTP m64, FRSTOR/FNSAVE */
+		switch (reg) {
+		case 0:
+			if (fp_load(vm, rm.va, 1, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+			break;
+		case 1: case 3:		/* FSTP m64 */
+			if (fp_store(vm, rm.va, 1, FPT(vm, 0)))
+				return -1;
+			vm->fptop = (vm->fptop + 1) & 7;
+			break;
+		case 2:			/* FST m64 */
+			if (fp_store(vm, rm.va, 1, FPT(vm, 0)))
+				return -1;
+			break;
+		case 4:			/* FSTSW m16 */
+			if (fp_store(vm, rm.va, 3, (double)fp_sw(vm)))
+				return -1;
+			break;
+		default: break;		/* FRSTOR/FNSAVE: no-op */
+		}
+		return 0;
+	case 6:			/* DE: integer mem arith with pop */
+		if (fp_load(vm, rm.va, 4, &v))
+			return -1;
+		switch (reg) {
+		case 0: FPT(vm, 0) = FPT(vm, 0) + v;
+			vm->fptop = (vm->fptop + 1) & 7; break;
+		case 1: FPT(vm, 0) = FPT(vm, 0) * v;
+			vm->fptop = (vm->fptop + 1) & 7; break;
+		case 2: fp_cmp(vm, FPT(vm, 0), v, 1); break;
+		case 3: fp_cmp(vm, FPT(vm, 0), v, 2); break;
+		case 4: FPT(vm, 0) = v - FPT(vm, 0);
+			vm->fptop = (vm->fptop + 1) & 7; break;
+		case 5: FPT(vm, 0) = FPT(vm, 0) - v;
+			vm->fptop = (vm->fptop + 1) & 7; break;
+		case 6: FPT(vm, 0) = v / FPT(vm, 0);
+			vm->fptop = (vm->fptop + 1) & 7; break;
+		case 7: FPT(vm, 0) = FPT(vm, 0) / v;
+			vm->fptop = (vm->fptop + 1) & 7; break;
+		default: break;
+		}
+		return 0;
+	case 7:			/* DF: FILD/FIST/FISTP m32/m16 */
+		kind = (reg >= 4) ? 3 : 4;	/* m16 vs m32 */
+		aop = reg & 3;			/* 0 load 1 store-pop 2 store 3 store-pop */
+		if (aop == 0) {		/* FILD */
+			if (fp_load(vm, rm.va, kind, &v))
+				return -1;
+			vm->fptop = (vm->fptop - 1) & 7;
+			FPT(vm, 0) = v;
+		} else {		/* FIST / FISTP */
+			if (fp_store(vm, rm.va, kind, FPT(vm, 0)))
+				return -1;
+			if (aop == 1 || aop == 3)
+				vm->fptop = (vm->fptop + 1) & 7;
+		}
+		return 0;
+	}
+	return 0;
+}
+
 int
 i486_run(struct i486_vm *vm, uint64_t max_steps)
 {
@@ -948,6 +1529,39 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 		case 0x9d:				/* popf */
 			s->eflags = pop32(vm) & 0x00fcffffu;
 			break;
+		case 0x9e: {				/* sahf: AH -> flags */
+			uint32_t ah = (s->regs[R_EAX] >> 8) & 0xff;
+			uint32_t f = s->eflags & ~(I486_CF | I486_PF |
+			    I486_AF | I486_ZF | I486_SF);
+			if (ah & 0x01)
+				f |= I486_CF;
+			if (ah & 0x04)
+				f |= I486_PF;
+			if (ah & 0x10)
+				f |= I486_AF;
+			if (ah & 0x40)
+				f |= I486_ZF;
+			if (ah & 0x80)
+				f |= I486_SF;
+			s->eflags = f;
+			break;
+		}
+		case 0x9f: {				/* lahf: flags -> AH */
+			uint32_t ah = 0x02;		/* bit 1 always set */
+			if (s->eflags & I486_CF)
+				ah |= 0x01;
+			if (s->eflags & I486_PF)
+				ah |= 0x04;
+			if (s->eflags & I486_AF)
+				ah |= 0x10;
+			if (s->eflags & I486_ZF)
+				ah |= 0x40;
+			if (s->eflags & I486_SF)
+				ah |= 0x80;
+			s->regs[R_EAX] = (s->regs[R_EAX] & ~0xff00u) |
+			    (ah << 8);
+			break;
+		}
 
 		case 0xa0: case 0xa1: case 0xa2: case 0xa3: {
 			/* mov moffs <-> acc */
@@ -1082,7 +1696,9 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 
 		case 0xd8: case 0xd9: case 0xda: case 0xdb:
 		case 0xdc: case 0xdd: case 0xde: case 0xdf:
-			return I486_FAULT;		/* x87: not yet */
+			if (fpu_exec(vm, op))
+				return I486_FAULT;
+			break;
 
 		case 0xe0: case 0xe1: case 0xe2: case 0xe3: {
 			/* loopne/loope/loop/jecxz */

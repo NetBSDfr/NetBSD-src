@@ -353,6 +353,17 @@ wasm_proc_fork(struct proc *p1, int copyfds)
 	p2->p_md = p1->p_md;
 	p2->p_stat = SACTIVE;
 	mutex_enter(&proc_lock);
+	/*
+	 * Join the parent's process group, exactly as fork1() does
+	 * (kern_fork.c: LIST_INSERT_AFTER(p1, p2, p_pglist)).  The memcpy
+	 * above already copied p_pgrp, but p_pglist lives in the zeroed
+	 * region, so without this the child is never a member of its pgrp:
+	 * pg_members stays empty, proc_enterpgrp() rejects setpgid() back
+	 * into it as a zombie pgrp (EPERM), and killpg()/pgrp signals find
+	 * no targets.  Job control depends on this.
+	 */
+	p2->p_pgrp = p1->p_pgrp;
+	LIST_INSERT_AFTER(p1, p2, p_pglist);
 	LIST_INSERT_HEAD(&allproc, p2, p_list);
 	atomic_inc_uint(&nprocs);
 	mutex_exit(&proc_lock);
