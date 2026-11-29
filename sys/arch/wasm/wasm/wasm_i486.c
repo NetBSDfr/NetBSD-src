@@ -78,6 +78,19 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/timevar.h>
+#include <sys/exec.h>
+#include <sys/lwp.h>
+#include <sys/module.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/syscallvar.h>
+#include <sys/fcntl.h>
+#include <sys/namei.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/vfs_syscalls.h>
+#include <dev/cons.h>
+#include <fs/tmpfs/tmpfs_args.h>
 
 #include <arch/wasm/wasm/emul_i486.h>
 
@@ -205,7 +218,7 @@ static const uint8_t i486_ptrmask[513] = {
 };
 
 static int i486_trace_nr;
-static int i486_trace_budget;	/* >0: trace next N syscalls (debug aid) */
+static int i486_trace_budget = 0;	/* >0: trace next N syscalls (debug aid) */
 static int i486_trace_on;
 
 static void
@@ -293,6 +306,7 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 
 	if (!i486_str(vm, a[0], path, sizeof(path)))
 		return -ENAMETOOLONG;
+	printf("i486: execve %s\n", path);
 	n = 0;
 	if (a[1] != 0) {
 		for (; n < I486_ARGC_MAX; n++) {
@@ -607,34 +621,40 @@ wasm_i486_syscall(struct i486_vm *vm)
 		return;
 	}
 	case SYS___nanosleep50: {
+		/* The wasm kernel has no timer interrupt, so the real
+		 * sys___nanosleep50 (which parks the lwp on a callout
+		 * that never fires) cannot be used: it unwinds the
+		 * running slice and the child is torn down as if it had
+		 * exited.  Delegate the sleep to the host (JSPI
+		 * Suspending import), exactly as SYS_clock_nanosleep
+		 * below does.  struct timespec50 on i386 is tv_sec
+		 * (int64) followed by tv_nsec (long, 32-bit). */
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
-		uint8_t req[16], rem[16];
 		uint8_t *g;
+		uint64_t sec = 0, usec;
+		uint32_t nsec = 0;
+		int k;
 
-		if (w == NULL)
+		if (w == NULL || w[0] == 0)
 			goto efault;
-		if (w[0] == 0) {
-			wasm_i486_ret(vm, EFAULT);
-			return;
-		}
 		g = i486_h(&vm->m, w[0]);
 		if (g == NULL)
 			goto efault;
-		memset(req, 0, sizeof(req));
-		memcpy(req, g, 12);
-		args[0] = (uint32_t)(uintptr_t)req;
+		for (k = 0; k < 8; k++)
+			sec |= (uint64_t)g[k] << (8 * k);
+		for (k = 0; k < 4; k++)
+			nsec |= (uint32_t)g[8 + k] << (8 * k);
+		usec = sec * 1000000u + nsec / 1000u;
+		if (usec > 0xffffffffu)
+			usec = 0xffffffffu;
 		if (w[1] != 0) {
 			g = i486_h(&vm->m, w[1]);
 			if (g == NULL)
 				goto efault;
-			memset(rem, 0, sizeof(rem));
-			args[1] = (uint32_t)(uintptr_t)rem;
-		} else
-			args[1] = 0;
-		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
-		if (rv == 0 && w[1] != 0)
-			memcpy(g, rem, 12);
-		wasm_i486_ret(vm, rv);
+			memset(g, 0, 12);	/* nothing remaining */
+		}
+		wasm_host_sleep((uint32_t)usec);
+		wasm_i486_ret(vm, 0);
 		return;
 	}
 	case SYS_clock_nanosleep: {
@@ -1165,4 +1185,188 @@ wasm_i486_free(void *arg)
 		return;
 	kmem_free(t->vm.m.hbase, I486_REGION_SIZE);
 	kmem_free(t, sizeof(*t));
+}
+
+/*
+ * execsw for ELF32 EM_386 binaries, so the kernel's own execve() can
+ * start an i386 program -- which it needs to run the real /sbin/init
+ * (PID 1) of a stock image.  Guest processes started by init use the
+ * interpreter's own fork/execve-reload path, not this handler, so the
+ * only caller is start_init; argv[0]=path and an empty environment are
+ * all init(8) needs (the rescue /etc/rc sets its own PATH).
+ *
+ * The loaded task is stashed and run by wasm_i486_pid1_run(), which
+ * setregs() arms as the LWP entry through the existing wasm_user_entry
+ * wrapper (ep_entry carries that function pointer, called as main()).
+ */
+static void *i486_pid1_task;
+
+static void
+wasm_i486_pid1_run(void)
+{
+
+	if (i486_pid1_task != NULL)
+		wasm_i486_exec(i486_pid1_task);
+}
+
+static int
+i486_read_vp(struct vnode *vp, kauth_cred_t cred, void **bufp, size_t *sizep)
+{
+	struct vattr va;
+	struct uio uio;
+	struct iovec iov;
+	uint8_t *buf;
+	size_t size;
+	int error;
+
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	error = VOP_GETATTR(vp, &va, cred);
+	if (error != 0 || va.va_size == 0 || va.va_size > (64 << 20)) {
+		VOP_UNLOCK(vp);
+		return error != 0 ? error : ENOEXEC;
+	}
+	size = (size_t)va.va_size;
+	buf = kmem_alloc(size, KM_SLEEP);
+	iov.iov_base = buf;
+	iov.iov_len = size;
+	uio.uio_iov = &iov;
+	uio.uio_iovcnt = 1;
+	uio.uio_offset = 0;
+	uio.uio_resid = (ssize_t)size;
+	uio.uio_rw = UIO_READ;
+	UIO_SETUP_SYSSPACE(&uio);
+	error = VOP_READ(vp, &uio, 0, cred);
+	VOP_UNLOCK(vp);
+	if (error != 0 || uio.uio_resid != 0) {
+		kmem_free(buf, size);
+		return error != 0 ? error : ENOEXEC;
+	}
+	*bufp = buf;
+	*sizep = size;
+	return 0;
+}
+
+static int
+exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
+{
+	const Elf32_Ehdr *eh = epp->ep_hdr;
+	char *argv0[2];
+	char *envp0[1];
+	void *image;
+	size_t size;
+	void *task;
+	int error;
+
+	if (epp->ep_hdrvalid < sizeof(*eh) ||
+	    memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0)
+		return ENOEXEC;
+	if (eh->e_ident[EI_CLASS] != ELFCLASS32 || eh->e_machine != EM_386)
+		return ENOEXEC;
+
+	error = i486_read_vp(epp->ep_vp, l->l_cred, &image, &size);
+	if (error != 0)
+		return error;
+
+	argv0[0] = __UNCONST(epp->ep_kname);
+	argv0[1] = NULL;
+	envp0[0] = NULL;
+
+	task = wasm_i486_load(image, size, argv0, envp0);
+	kmem_free(image, size);
+	if (task == NULL)
+		return ENOEXEC;
+
+	i486_pid1_task = task;
+	epp->ep_entry = (vaddr_t)(uintptr_t)wasm_i486_pid1_run;
+	epp->ep_vm_minaddr = VM_MIN_ADDRESS;
+	epp->ep_vm_maxaddr = VM_MAX_ADDRESS;
+	epp->ep_taddr = 0;
+	epp->ep_tsize = 0;
+	epp->ep_daddr = 0;
+	epp->ep_dsize = 0;
+
+	error = exec_setup_stack(l, epp);
+	if (error != 0)
+		return error;
+
+	/*
+	 * Seed fd 0/1/2 on /dev/console for PID1.  Real init(8) expects
+	 * them and never opens the console itself; the kernel-execve boot
+	 * path (unlike the WASM_SYS_spawn path) does not seed them either,
+	 * so init's first write() would return EBADF and the console stay
+	 * dead.  Do it here, in the execve context, where kernel namei
+	 * resolves absolute paths against the mounted root -- by the time
+	 * the guest entry runs, that context is gone and the /dev/console
+	 * lookup fails ENOENT.
+	 */
+	if (l->l_proc->p_pid == 1) {
+		struct tmpfs_args ta;
+		register_t rv;
+		struct sys_open_args oa;
+		int j, e2;
+
+		/*
+		 * The stock rescue image ships an empty /dev: its rc runs
+		 * no MAKEDEV and the rescue/etc sets carry no device nodes.
+		 * The md root is a read-only FFS, so nodes cannot be made on
+		 * it either.  The real smolBSD kernel mounts a tmpfs on /dev
+		 * and populates the nodes before init(8) starts; do the same
+		 * so init gets fd 0/1/2 on /dev/console.  Done here, in the
+		 * execve context, where kernel namei resolves against the
+		 * mounted root.
+		 */
+		memset(&ta, 0, sizeof(ta));
+		ta.ta_version = TMPFS_ARGS_VERSION;
+		ta.ta_root_mode = 0777;
+		e2 = do_sys_mount(l, "tmpfs", UIO_SYSSPACE, "/dev", 0,
+		    &ta, UIO_SYSSPACE, sizeof(ta), &rv);
+		if (e2 != 0)
+			printf("i486: mount tmpfs /dev failed: %d\n", e2);
+		e2 = do_sys_mknod(l, "/dev/console", S_IFCHR | 0600,
+		    cn_tab->cn_dev, UIO_SYSSPACE);
+		if (e2 != 0)
+			printf("i486: mknod /dev/console failed: %d\n", e2);
+
+		SCARG(&oa, path) = (long)(uintptr_t)"/dev/console";
+		SCARG(&oa, flags) = O_RDWR;
+		SCARG(&oa, mode) = 0;
+		for (j = 0; j < 3; j++)
+			(void)sys_open(l, &oa, &rv);
+	}
+
+	return 0;
+}
+
+static struct execsw exec_i486_execsw[] = {
+	{
+		.es_hdrsz = sizeof(Elf32_Ehdr),
+		.es_makecmds = exec_i486_makecmds,
+		.es_emul = &emul_netbsd,
+		.es_prio = EXECSW_PRIO_ANY,
+		.es_arglen = 0,
+		.es_copyargs = copyargs,
+		.es_setregs = NULL,
+		.es_coredump = NULL,
+		.es_setup_stack = exec_setup_stack,
+	},
+};
+
+MODULE(MODULE_CLASS_EXEC, exec_i486, NULL);
+
+static int
+exec_i486_modcmd(modcmd_t cmd, void *arg)
+{
+
+	switch (cmd) {
+	case MODULE_CMD_INIT:
+		return exec_add(exec_i486_execsw,
+		    __arraycount(exec_i486_execsw));
+
+	case MODULE_CMD_FINI:
+		return exec_remove(exec_i486_execsw,
+		    __arraycount(exec_i486_execsw));
+
+	default:
+		return ENOTTY;
+	}
 }

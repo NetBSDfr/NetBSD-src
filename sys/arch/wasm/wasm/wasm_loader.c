@@ -1190,6 +1190,18 @@ wasm_user_svc(int nr, int argp)
 	case SYS_setpgid:
 		error = sys_setpgid(l, uap, &rv);
 		break;
+	case SYS_setsid:
+		error = sys_setsid(l, uap, &rv);
+		break;
+	case SYS___setlogin:
+		error = sys___setlogin(l, uap, &rv);
+		break;
+	case SYS_revoke:
+		/* The console is the wasm nullcons: revoking it has no
+		 * meaning and VOP_REVOKE on its spec vnode faults.  init's
+		 * setctty() ignores the return, so a no-op is correct. */
+		error = 0;
+		break;
 	case SYS_fsync:
 		error = sys_fsync(l, uap, &rv);
 		break;
