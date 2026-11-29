@@ -1243,15 +1243,17 @@ int
 i486_run(struct i486_vm *vm, uint64_t max_steps)
 {
 	struct i486_state *s = &vm->s;
-	uint64_t n = 0;
+	uint64_t n = 0, base = vm->steps;
 
 	for (;;) {
 		uint32_t op, op2, v, imm = 0, addr, cf32;
 		struct rm rm;
 		int sz, rep, alu, sub;
 
-		if (vm->stop)
+		if (vm->stop) {
+			vm->steps = base + n;
 			return I486_OK;
+		}
 		/*
 		 * A synchronously delivered signal handler returned to
 		 * the sentinel: restore the context interrupted at
@@ -1271,9 +1273,11 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 			    s->eip, s->regs[R_ESP], s->regs[R_EAX],
 			    s->regs[R_EBX]);
 		}
-		if (++n > max_steps && max_steps)
+		if (++n > max_steps && max_steps) {
+			vm->steps = base + n;
 			return I486_STEP;
-		vm->steps = n;
+		}
+		vm->steps = base + n;
 
 		sz = 4;
 		rep = 0;

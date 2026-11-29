@@ -546,6 +546,42 @@ i486_msghdr_to_host(struct i486_vm *vm, uint32_t gva, struct msghdr *out,
 	return 0;
 }
 
+/*
+ * Translate a guest readv/writev iovec array: copy it into a caller-provided
+ * kernel-local buffer and map each iov_base to a host address, so the
+ * kernel's sys_readv/sys_writev -- which copyin/copyout through identity
+ * memcpy -- read and write the right memory.  *iovpp receives the host array
+ * (NULL when iovcnt <= 0).  Returns 0 or an errno.
+ */
+static int
+i486_iovec_to_host(struct i486_vm *vm, uint32_t gva, int iovcnt,
+    struct iovec *iovbuf, int iovcap, struct iovec **iovpp)
+{
+	struct iovec *giov;
+	int i;
+
+	if (iovcnt <= 0) {
+		*iovpp = NULL;
+		return 0;
+	}
+	if (iovcnt > iovcap)
+		return EINVAL;
+	giov = (struct iovec *)i486_h(&vm->m, gva);
+	if (giov == NULL)
+		return EFAULT;
+	for (i = 0; i < iovcnt; i++) {
+		iovbuf[i] = giov[i];
+		if (iovbuf[i].iov_base != NULL) {
+			iovbuf[i].iov_base = i486_h(&vm->m,
+			    (uint32_t)(uintptr_t)iovbuf[i].iov_base);
+			if (iovbuf[i].iov_base == NULL)
+				return EFAULT;
+		}
+	}
+	*iovpp = iovbuf;
+	return 0;
+}
+
 static void
 wasm_i486_syscall(struct i486_vm *vm)
 {
@@ -1087,6 +1123,33 @@ wasm_i486_syscall(struct i486_vm *vm)
 				gm->msg_flags = mh.msg_flags;
 			}
 		}
+		wasm_i486_ret(vm, rv);
+		return;
+	}
+	case SYS_readv: case SYS_writev: {
+		/*
+		 * readv/writev carry an iovec array whose iov_base entries
+		 * are guest pointers the top-level ptrmask cannot reach, so
+		 * translate them here before handing the marshalled array to
+		 * the kernel.
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		struct iovec iovbuf[64];
+		struct iovec *iov;
+		int e;
+
+		if (w == NULL)
+			goto efault;
+		e = i486_iovec_to_host(vm, w[1], (int)(int32_t)w[2], iovbuf,
+		    (int)__arraycount(iovbuf), &iov);
+		if (e != 0) {
+			wasm_i486_ret(vm, -e);
+			return;
+		}
+		args[0] = w[0];
+		args[1] = (uint32_t)(uintptr_t)iov;
+		args[2] = w[2];
+		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
 		wasm_i486_ret(vm, rv);
 		return;
 	}

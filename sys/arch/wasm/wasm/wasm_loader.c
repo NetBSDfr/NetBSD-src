@@ -143,6 +143,38 @@ wasm_set_concurrency(int v)
 	return 0;
 }
 
+/*
+ * Socket-syscall diagnostic.  The host calls wasm_set_socktrace(1) to trace
+ * unix-domain socket syscalls (entry + result) so a stalled client/server
+ * handshake can be located.  Off by default; the demo path is unaffected.
+ */
+static int wasm_sock_trace;
+
+int	wasm_set_socktrace(int);
+int
+wasm_set_socktrace(int v)
+{
+	wasm_sock_trace = v;
+	return 0;
+}
+
+/* true for the unix-domain socket syscalls we route to the kernel */
+static bool
+wasm_sock_svc_p(int nr)
+{
+
+	switch (nr) {
+	case SYS___socket30: case SYS_bind: case SYS_listen:
+	case SYS_connect: case SYS_accept: case SYS_sendto:
+	case SYS_recvfrom: case SYS_getsockname: case SYS_getpeername:
+	case SYS_setsockopt: case SYS_readv: case SYS_writev:
+	case SYS_poll:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* wasm_callin.s: call_indirect into the user module's _start */
 int32_t	wasm_user_start(int32_t, uint32_t);
 
@@ -1172,6 +1204,10 @@ wasm_user_svc(int nr, int argp)
 	/* Keep the host-backed clock's timehands fresh (see clock.c). */
 	wasm_clock_tick();
 
+	if (wasm_sock_trace && wasm_sock_svc_p(nr))
+		printf("[sock] pid %d svc %d enter\n",
+		    (int)curlwp->l_proc->p_pid, nr);
+
 	/* Ctrl-C pending: unwind the slice as if killed by SIGINT. */
 	if (wasm_child_sigterm()) {
 		wasm_engine_throw();	/* to wasm_run_child */
@@ -1492,6 +1528,12 @@ wasm_user_svc(int nr, int argp)
 	case SYS_recvfrom:
 		error = sys_recvfrom(l, uap, &rv);
 		break;
+	case SYS_readv:
+		error = sys_readv(l, uap, &rv);
+		break;
+	case SYS_writev:
+		error = sys_writev(l, uap, &rv);
+		break;
 	case SYS_getsockname:
 		error = sys_getsockname(l, uap, &rv);
 		break;
@@ -1591,6 +1633,11 @@ wasm_user_svc(int nr, int argp)
 		printf("wasm: svc %d unimplemented\n", nr);
 		return -EINVAL;
 	}
+
+	if (wasm_sock_trace && wasm_sock_svc_p(nr))
+		printf("[sock] pid %d svc %d -> %d\n",
+		    (int)curlwp->l_proc->p_pid, nr,
+		    error != 0 ? -error : (int)rv);
 
 	return error != 0 ? -error : (int)rv;
 }
