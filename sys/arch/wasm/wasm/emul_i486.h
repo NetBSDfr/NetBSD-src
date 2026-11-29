@@ -60,6 +60,16 @@ struct i486_state {
 #define	I486_STEP	2	/* max_steps exhausted */
 
 /*
+ * wasm_user_svc() return sentinel: the guest blocked on an inter-process
+ * event (poll timeout, pipe/socket read with no data).  The i486 dispatcher
+ * rewinds EIP over the 2-byte int $0x80 and stops the slice, so the host can
+ * run another child; re-entering the slice re-dispatches (retries) the
+ * syscall.  Returned only when the host enabled wasm_concurrency; otherwise
+ * the epoch suspends in the host (JSPI) as before.
+ */
+#define	WASM_BLOCK	1000000
+
+/*
  * Syscall bridge: guest executed int $0x80.  Handler reads the syscall
  * number from regs[R_EAX] and args from the guest stack at esp+4
  * (NetBSD/i386 stack-passing ABI), sets regs[R_EAX]/[R_EDX] and the

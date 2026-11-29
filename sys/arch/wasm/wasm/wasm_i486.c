@@ -1091,6 +1091,11 @@ wasm_i486_syscall(struct i486_vm *vm)
 		if (sp == NULL)
 			goto efault;
 		rv = wasm_user_svc(nr, (int)(uintptr_t)(sp + 4));
+		if (rv == WASM_BLOCK) {
+			vm->s.eip -= 2;	/* back over int $0x80: retry on resume */
+			vm->stop = 1;
+			return;
+		}
 		wasm_i486_ret(vm, rv);
 		return;
 	}
@@ -1113,6 +1118,11 @@ wasm_i486_syscall(struct i486_vm *vm)
 			goto efault;
 	}
 	rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+	if (rv == WASM_BLOCK) {
+		vm->s.eip -= 2;		/* back over int $0x80: retry on resume */
+		vm->stop = 1;
+		return;
+	}
 	wasm_i486_ret(vm, rv);
 	return;
 
@@ -1533,7 +1543,12 @@ int
 wasm_i486_exec(void *arg)
 {
 	struct wasm_i486_task *t = arg;
-	int rv = i486_run(&t->vm, 0);
+	int rv;
+
+	/* A resumed slice (concurrency mode) re-enters here after a block
+	 * left stop set; clear it so i486_run runs from the rewound EIP. */
+	t->vm.stop = 0;
+	rv = i486_run(&t->vm, 0);
 
 	if (rv != I486_OK) {
 		uint8_t *p = i486_h(&t->vm.m, t->vm.s.eip);

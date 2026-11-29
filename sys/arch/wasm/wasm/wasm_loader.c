@@ -125,6 +125,24 @@ wasm_set_jspi(int v)
 	return 0;
 }
 
+/*
+ * Concurrency mode.  The host calls wasm_set_concurrency(1) when it runs a
+ * round-robin child scheduler.  A syscall that would block on an
+ * inter-process event then returns WASM_BLOCK (ending the child's slice so
+ * another child can run) instead of suspending the whole epoch via JSPI.
+ * With the flag off (default) the epoch model is serial and behaves exactly
+ * as before: one child slice at a time, resumed only on console input.
+ */
+static int wasm_concurrency;
+
+int	wasm_set_concurrency(int);
+int
+wasm_set_concurrency(int v)
+{
+	wasm_concurrency = v;
+	return 0;
+}
+
 /* wasm_callin.s: call_indirect into the user module's _start */
 int32_t	wasm_user_start(int32_t, uint32_t);
 
@@ -270,8 +288,12 @@ struct wasm_child {
 	int32_t		c_slot;		/* host function-table slot */
 	int	c_started;
 	int	c_forked;	/* fd table inherited, no console seed */
-	int		c_running;
-	int		c_exited;
+	int	c_seeded;	/* console fd 0/1/2 already opened (first slice) */
+	int	c_running;
+	int	c_block;	/* slice ended blocked on an inter-process event
+				 * (concurrency mode): proc/fd/guest state kept
+				 * intact so the host can resume this child */
+	int	c_exited;
 	int		c_exitcode;
 	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
 	int		c_termsig;	/* signal it died from (wait status) */
@@ -748,9 +770,10 @@ wasm_child_trampoline(void *arg)
 		/* init-style console seeding: real i386 binaries
 		 * expect fd 0/1/2 open; child fd table starts empty
 		 * (forked children inherit the parent's table) */
-		if (!c->c_forked) {
+		if (!c->c_forked && !c->c_seeded) {
 			for (i = 0; i < 3; i++)
 				(void)sys_open(curlwp, &oa, &rv);
+			c->c_seeded = 1;
 		}
 		c->c_rv = wasm_i486_exec(c->c_i486);
 		return;
@@ -790,6 +813,7 @@ wasm_run_child(int32_t idx)
 	oldreader = wasm_console_reader;
 	c->c_started = 1;
 	c->c_running = 1;
+	c->c_block = 0;		/* cleared unless a svc returns WASM_BLOCK */
 	wasm_current_child = idx;
 	wasm_console_reader = 0;	/* a fresh slice is not yet reading */
 	curlwp->l_proc = c->c_proc;
@@ -800,6 +824,23 @@ wasm_run_child(int32_t idx)
 	if (g != 0)
 		wasm_sp_restore(&wasm_slice_sp);
 	wasm_slice_sp = oldsp;
+
+	if (c->c_block) {
+		/*
+		 * Blocked on an inter-process event (concurrency mode): end
+		 * the slice but keep the proc, fd table, and guest state
+		 * intact so the host can resume this child -- retrying the
+		 * syscall -- after running others.  No fd teardown, no SZOMB,
+		 * no exit report.  The guest EIP was rewound over int $0x80
+		 * by the dispatcher, so re-entry re-dispatches the syscall.
+		 */
+		curlwp->l_fd = oldfd;
+		curlwp->l_proc = oldp;
+		wasm_current_child = oldchild;
+		wasm_console_reader = oldreader;
+		c->c_running = 0;
+		return 0;
+	}
 
 	/* exit1-style fd teardown, still in child context */
 	fd_free();
@@ -1063,7 +1104,8 @@ wasm_user_svc(int nr, int argp)
 
 			fp = fd_getfile(SCARG(ra, fd));
 			if (fp != NULL) {
-				ispipe = fp->f_type == DTYPE_PIPE;
+				ispipe = fp->f_type == DTYPE_PIPE ||
+				    fp->f_type == DTYPE_SOCKET;
 				if (ispipe) {
 					wasnb = (fp->f_flag & FNONBLOCK) != 0;
 					fp->f_flag |= FNONBLOCK;
@@ -1081,6 +1123,10 @@ wasm_user_svc(int nr, int argp)
 			if (error != EWOULDBLOCK || wasm_jspi == 0)
 				break;
 			if (ispipe) {
+				if (wasm_concurrency && wasm_current_child >= 0) {
+					wasm_children[wasm_current_child].c_block = 1;
+					return WASM_BLOCK;
+				}
 				wasm_host_wait(WASM_WAIT_CHILD);
 			} else {
 				/* Blocked reading the console: this is the
@@ -1405,6 +1451,10 @@ wasm_user_svc(int nr, int argp)
 					rv = 0;	/* timed out, no events */
 					break;
 				}
+			}
+			if (wasm_concurrency && wasm_current_child >= 0) {
+				wasm_children[wasm_current_child].c_block = 1;
+				return WASM_BLOCK;
 			}
 			wasm_host_wait(WASM_WAIT_CHILD);
 		}
