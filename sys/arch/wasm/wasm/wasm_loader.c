@@ -1301,6 +1301,59 @@ wasm_user_svc(int nr, int argp)
 	case SYS_sched_yield:
 		error = 0;
 		break;
+	/*
+	 * Unix-domain sockets, kqueue, pipe2 and getvfsstat: pass the
+	 * (already pointer-translated) args struct straight to the kernel.
+	 * The kernel's socket layer (uipc_socket + uipc_usrreq) and event
+	 * layer (kern_event) are compiled in; only the i486 shim lacked the
+	 * route.  kevent (svc 345) is deliberately absent: its struct
+	 * kevent100 ABI differs from the kernel's and needs marshalling.
+	 */
+	case SYS___socket30:
+		error = sys___socket30(l, uap, &rv);
+		break;
+	case SYS_bind:
+		error = sys_bind(l, uap, &rv);
+		break;
+	case SYS_listen:
+		error = sys_listen(l, uap, &rv);
+		break;
+	case SYS_connect:
+		error = sys_connect(l, uap, &rv);
+		break;
+	case SYS_accept:
+		error = sys_accept(l, uap, &rv);
+		break;
+	case SYS_sendto:
+		error = sys_sendto(l, uap, &rv);
+		break;
+	case SYS_recvfrom:
+		error = sys_recvfrom(l, uap, &rv);
+		break;
+	case SYS_getsockname:
+		error = sys_getsockname(l, uap, &rv);
+		break;
+	case SYS_getpeername:
+		error = sys_getpeername(l, uap, &rv);
+		break;
+	case SYS_setsockopt:
+		error = sys_setsockopt(l, uap, &rv);
+		break;
+	case SYS_getsockopt:
+		error = sys_getsockopt(l, uap, &rv);
+		break;
+	case SYS_socketpair:
+		error = sys_socketpair(l, uap, &rv);
+		break;
+	case SYS_pipe2:
+		error = sys_pipe2(l, uap, &rv);
+		break;
+	case SYS_kqueue:
+		error = sys_kqueue(l, uap, &rv);
+		break;
+	case SYS___getvfsstat90:
+		error = sys___getvfsstat90(l, uap, &rv);
+		break;
 	case SYS_exit:
 		if (wasm_current_child >= 0) {
 			struct wasm_child *c = &wasm_children[wasm_current_child];

@@ -221,6 +221,27 @@ static const uint8_t i486_ptrmask[513] = {
 	 * are i486 binaries, unlike the wasm32 svc path where guest==host). */
 	[SYS___mount50]		= I486_PTR(0) | I486_PTR(1) | I486_PTR(3),
 	[SYS_unmount]		= I486_PTR(0),
+	/*
+	 * Unix-domain sockets + pipe2 + getvfsstat, routed to the kernel's
+	 * sys_* in wasm_user_svc().  sockaddr/iovec/optval/statvfs are guest
+	 * pointers (translated here); the structs are ABI-identical between
+	 * i386 and wasm32 (no 64-bit fields), so the kernel's copyin/copyout
+	 * (plain memcpy) reads them directly.  socket30/listen/kqueue take no
+	 * pointer args and need no entry.  kevent (svc 345) is NOT here: its
+	 * struct kevent100 ABI differs from the kernel's and needs marshalling.
+	 */
+	[SYS_bind]		= I486_PTR(1),
+	[SYS_connect]		= I486_PTR(1),
+	[SYS_accept]		= I486_PTR(1) | I486_PTR(2),
+	[SYS_sendto]		= I486_PTR(1) | I486_PTR(4),
+	[SYS_recvfrom]		= I486_PTR(1) | I486_PTR(4) | I486_PTR(5),
+	[SYS_getsockname]	= I486_PTR(1) | I486_PTR(2),
+	[SYS_getpeername]	= I486_PTR(1) | I486_PTR(2),
+	[SYS_setsockopt]	= I486_PTR(3),
+	[SYS_getsockopt]	= I486_PTR(3) | I486_PTR(4),
+	[SYS_socketpair]	= I486_PTR(3),
+	[SYS_pipe2]		= I486_PTR(0),
+	[SYS___getvfsstat90]	= I486_PTR(0),
 };
 
 static int i486_trace_nr;
