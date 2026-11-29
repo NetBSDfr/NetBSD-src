@@ -359,6 +359,24 @@ i486_mmap(struct wasm_i486_task *t, uint32_t addr, uint32_t len,
 }
 
 /*
+ * Record the exec'd program's basename in p_comm so ps/top report the
+ * real command name.  fork() copies the parent's p_comm (it lives in the
+ * p_startcopy..p_endcopy region) and our exec reloads the image in place
+ * without going through the kernel's execve1(), so without this every
+ * child keeps the inherited name ("init") forever.
+ */
+static void
+i486_set_pcomm(const char *path)
+{
+	struct proc *p = curlwp->l_proc;
+	const char *base = strrchr(path, '/');
+
+	base = (base != NULL) ? base + 1 : path;
+	memset(p->p_comm, 0, sizeof(p->p_comm));
+	strlcpy(p->p_comm, base, sizeof(p->p_comm));
+}
+
+/*
  * execve: reload this task in place from the named binary.  argv and
  * envp are guest pointer arrays; strings are copied out before the
  * old image is replaced.  Returns 0 (guest continues as the new
@@ -406,6 +424,8 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 	if (error != 0)
 		return -error;
 	error = wasm_i486_reload(t, buf, size, kargv, kenvp);
+	if (error == 0)
+		i486_set_pcomm(path);
 	kmem_free(buf, size);
 	for (i = 0; kargv[i] != NULL; i++)
 		kmem_free(kargv[i], 256);
