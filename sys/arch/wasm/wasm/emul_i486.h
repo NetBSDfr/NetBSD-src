@@ -70,6 +70,14 @@ struct i486_state {
 #define	WASM_BLOCK	1000000
 
 /*
+ * wasm_i486_exec() return sentinel: the slice exhausted its instruction
+ * budget (cooperative preemption) without blocking or exiting.  The trampoline
+ * ends the slice (like a block) so the host can run another child; re-entry
+ * resumes the interpreter at the current EIP (no syscall retry).
+ */
+#define	WASM_YIELD	1000001
+
+/*
  * Syscall bridge: guest executed int $0x80.  Handler reads the syscall
  * number from regs[R_EAX] and args from the guest stack at esp+4
  * (NetBSD/i386 stack-passing ABI), sets regs[R_EAX]/[R_EDX] and the

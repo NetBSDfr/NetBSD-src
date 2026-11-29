@@ -122,6 +122,7 @@ struct wasm_i486_task {
 };
 
 extern int wasm_user_svc(int, int);
+extern int wasm_in_child_slice(void);
 extern int wasm_child_spawn(const char *, char *const *);
 extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
@@ -245,6 +246,14 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS___getvfsstat90]	= I486_PTR(0),
 	[SYS_poll]		= I486_PTR(0),
 };
+
+/*
+ * Cooperative slice budget: i486_run stops after this many guest
+ * instructions so a compute-bound or busy-retrying child yields the slice
+ * (WASM_YIELD) and the host round-robin can run others.  Large enough that
+ * ordinary commands finish in a few slices; small enough to bound a spin.
+ */
+#define	WASM_SLICE_STEPS	200000u
 
 static int i486_trace_nr;
 static int i486_trace_budget = 0;	/* >0: trace next N syscalls (debug aid) */
@@ -1548,7 +1557,10 @@ wasm_i486_exec(void *arg)
 	/* A resumed slice (concurrency mode) re-enters here after a block
 	 * left stop set; clear it so i486_run runs from the rewound EIP. */
 	t->vm.stop = 0;
-	rv = i486_run(&t->vm, 0);
+	rv = i486_run(&t->vm, wasm_in_child_slice() ? WASM_SLICE_STEPS : 0);
+
+	if (rv == I486_STEP)
+		return WASM_YIELD;	/* cooperative preemption: yield slice */
 
 	if (rv != I486_OK) {
 		uint8_t *p = i486_h(&t->vm.m, t->vm.s.eip);

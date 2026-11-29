@@ -776,6 +776,13 @@ wasm_child_trampoline(void *arg)
 			c->c_seeded = 1;
 		}
 		c->c_rv = wasm_i486_exec(c->c_i486);
+		if (c->c_rv == WASM_YIELD) {
+			/* Preempted (slice budget): end the slice like a
+			 * block so the host runs another child; re-entry
+			 * resumes the interpreter at the current EIP. */
+			c->c_rv = 0;
+			c->c_block = 1;
+		}
 		return;
 	}
 	c->c_rv = wasm_user_start(c->c_slot,
@@ -790,6 +797,7 @@ wasm_child_trampoline(void *arg)
  * wasm_engine_throw (SYS_exit) unwinds back to the guarded frame.
  */
 int	wasm_run_child(int32_t);
+void	wasm_dump_children(void);
 int
 wasm_run_child(int32_t idx)
 {
@@ -894,6 +902,16 @@ wasm_child_max(void)
 	return WASM_CHILD_MAX;
 }
 
+/* true while a child (not init) slice is executing: used to bound only
+ * child slices with the preemption budget, never init (the boot loop). */
+int	wasm_in_child_slice(void);
+int
+wasm_in_child_slice(void)
+{
+
+	return wasm_current_child >= 0;
+}
+
 int	wasm_child_runnable(int32_t);
 int
 wasm_child_runnable(int32_t idx)
@@ -930,6 +948,28 @@ wasm_child_steps(int32_t idx)
 	if (c->c_i486 == NULL)
 		return 0;		/* native wasm child: no step count */
 	return (int64_t)((struct i486_vm *)c->c_i486)->steps;
+}
+
+/* debug: dump the child table (dbg aid for the concurrency scheduler) */
+void	wasm_dump_children(void);
+void
+wasm_dump_children(void)
+{
+	struct wasm_child *c;
+	int i;
+
+	printf("=== child table ===\n");
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		c = &wasm_children[i];
+		if (c->c_proc == NULL)
+			continue;
+		printf("  idx %d pid %d ppid %d started %d running %d "
+		    "block %d exited %d forked %d\n", i,
+		    (int)c->c_proc->p_pid, (int)c->c_parent,
+		    c->c_started, c->c_running, c->c_block, c->c_exited,
+		    c->c_forked);
+	}
+	printf("  current_child %d\n", wasm_current_child);
 }
 
 /*
@@ -1089,6 +1129,13 @@ wasm_child_wait(idtype_t idtype, id_t id, int *status, register_t *rvp)
 		}
 		if (live == 0)
 			continue;
+		if (wasm_concurrency && wasm_current_child >= 0) {
+			/* A child waiting on a blocked child: end the slice
+			 * (retry on resume) so the host can run the waited
+			 * child; only init suspends the epoch via JSPI. */
+			wasm_children[wasm_current_child].c_block = 1;
+			return WASM_BLOCK;
+		}
 		if (wasm_jspi == 0)
 			return EWOULDBLOCK;
 		wasm_host_wait(WASM_WAIT_CHILD);
@@ -1297,6 +1344,8 @@ wasm_user_svc(int nr, int argp)
 
 		error = wasm_child_wait(pid == -1 ? P_ALL : P_PID,
 		    (id_t)pid, SCARG(wa, status), &rv);
+		if (error == WASM_BLOCK)
+			return WASM_BLOCK;
 		break;
 	}
 	case SYS_wait6: {
@@ -1312,6 +1361,8 @@ wasm_user_svc(int nr, int argp)
 
 		error = wasm_child_wait(SCARG(wa, idtype), SCARG(wa, id),
 		    SCARG(wa, status), &rv);
+		if (error == WASM_BLOCK)
+			return WASM_BLOCK;
 		break;
 	}
 	case SYS_lseek:
