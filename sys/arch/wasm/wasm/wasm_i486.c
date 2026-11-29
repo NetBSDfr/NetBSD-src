@@ -439,6 +439,29 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 void	wasm_host_sleep(uint32_t)
     __attribute__((import_module("host"), import_name("sleep")));
 
+/*
+ * Console terminal size, reported to guest programs through the faked
+ * TIOCGWINSZ ioctl below.  The host (browser/node terminal) pushes the
+ * real window size via wasm_console_set_winsize() on startup and on every
+ * resize; the 80x24 default matches the xterm.js initial grid.  The epoch
+ * model has no async signals, so a resize only affects commands started
+ * after it (no SIGWINCH is delivered to a running command).
+ */
+static uint32_t i486_tty_cols = 80;
+static uint32_t i486_tty_rows = 24;
+
+int	wasm_console_set_winsize(int, int);	/* exported (--export-all) */
+int
+wasm_console_set_winsize(int cols, int rows)
+{
+
+	if (cols >= 1 && cols <= 4096)
+		i486_tty_cols = (uint32_t)cols;
+	if (rows >= 1 && rows <= 4096)
+		i486_tty_rows = (uint32_t)rows;
+	return 0;
+}
+
 static void
 wasm_i486_syscall(struct i486_vm *vm)
 {
@@ -683,8 +706,22 @@ wasm_i486_syscall(struct i486_vm *vm)
 				memcpy(p, &pg, 4);
 			}
 			break;
+		case 0x40087468u:		/* TIOCGWINSZ */
+			if (p == NULL) {
+				wasm_i486_ret(vm, EINVAL);
+				return;
+			}
+			/* struct winsize { u_short row, col, xpixel, ypixel } */
+			memset(p, 0, 8);
+			{
+				uint16_t ws[4];
+				ws[0] = (uint16_t)i486_tty_rows;
+				ws[1] = (uint16_t)i486_tty_cols;
+				memcpy(p, ws, 8);
+			}
+			break;
 		default:
-			break;	/* generous: TIOCSETA, GWINSZ, SPGRP ok */
+			break;	/* generous: TIOCSETA, SPGRP ok */
 		}
 		wasm_i486_ret(vm, 0);
 		return;
