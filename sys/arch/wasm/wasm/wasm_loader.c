@@ -877,6 +877,62 @@ wasm_take_pending(void)
 }
 
 /*
+ * Host round-robin scheduler interface (concurrency mode).  The host loops
+ * idx over [0, wasm_child_max()) and runs each runnable child slice until
+ * none is runnable; a child is runnable when it exists, has not exited, and
+ * is not currently mid-slice (so it is either never started or blocked on an
+ * inter-process event awaiting a retry).  wasm_child_exited tells the host a
+ * child finished so it can resume init's wait to reap it; wasm_child_steps
+ * returns the guest instruction count so the host can tell a productive
+ * slice from an idle re-poll (adaptive backoff, no busy spin).
+ */
+int	wasm_child_max(void);
+int
+wasm_child_max(void)
+{
+
+	return WASM_CHILD_MAX;
+}
+
+int	wasm_child_runnable(int32_t);
+int
+wasm_child_runnable(int32_t idx)
+{
+	struct wasm_child *c;
+
+	if (idx < 0 || idx >= WASM_CHILD_MAX)
+		return 0;
+	c = &wasm_children[idx];
+	return c->c_proc != NULL && !c->c_exited && !c->c_running;
+}
+
+int	wasm_child_exited(int32_t);
+int
+wasm_child_exited(int32_t idx)
+{
+	struct wasm_child *c;
+
+	if (idx < 0 || idx >= WASM_CHILD_MAX)
+		return 0;
+	c = &wasm_children[idx];
+	return c->c_proc != NULL && c->c_exited;
+}
+
+int64_t	wasm_child_steps(int32_t);
+int64_t
+wasm_child_steps(int32_t idx)
+{
+	struct wasm_child *c;
+
+	if (idx < 0 || idx >= WASM_CHILD_MAX)
+		return 0;
+	c = &wasm_children[idx];
+	if (c->c_i486 == NULL)
+		return 0;		/* native wasm child: no step count */
+	return (int64_t)((struct i486_vm *)c->c_i486)->steps;
+}
+
+/*
  * wasm_child_run_pending: run every never-started child of the current
  * proc as a nested slice.  Serves the guest sigsuspend(2): the epoch
  * model has no signal delivery, so a shell that blocks SIGCHLD, forks,
@@ -1128,6 +1184,14 @@ wasm_user_svc(int nr, int argp)
 					return WASM_BLOCK;
 				}
 				wasm_host_wait(WASM_WAIT_CHILD);
+			} else if (wasm_concurrency && wasm_current_child >= 0) {
+				/* A child reading the terminal (e.g. a tmux
+				 * client owning the tty): block and let the
+				 * host re-run it when input arrives, rather
+				 * than suspending the epoch -- only init
+				 * idles the whole epoch on console input. */
+				wasm_children[wasm_current_child].c_block = 1;
+				return WASM_BLOCK;
 			} else {
 				/* Blocked reading the console: this is the
 				 * prompt reader.  Ctrl-C must discard the
