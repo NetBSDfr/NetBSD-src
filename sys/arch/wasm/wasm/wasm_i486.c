@@ -83,8 +83,11 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/module.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
 #include <sys/syscallvar.h>
 #include <sys/fcntl.h>
+#include <sys/mman.h>
 #include <sys/namei.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -265,25 +268,62 @@ i486_brk(struct wasm_i486_task *t, uint32_t nb)
 }
 
 /*
- * Guest anonymous mmap: bump allocator between the brk reserve and
- * the stack guard.  Hints and MAP_FIXED are ignored (the region is
- * private to this guest and the arena is fresh zeroed memory).
- * MAP_ALIGNED is honored: libc's startup stack mmap asks for a 4 MB
- * region at 2 MB alignment and rejects anything else.
+ * Guest mmap.  Anonymous mappings (fd < 0) bump-allocate from the arena
+ * between the brk reserve and the stack guard.  File mappings (fd >= 0,
+ * used by ld.elf_so to load shared libraries) read the file's bytes
+ * straight into the guest region with vn_rdwr.  MAP_FIXED maps at a
+ * caller-chosen address: ld.elf_so first reserves an anonymous span, then
+ * MAP_FIXED-maps each PT_LOAD into it and a final anonymous span for bss.
+ * Protection is advisory here (there is no MMU): every page is RWX and
+ * mprotect is a no-op, so ld.elf_so's GOT-writable / RELRO mprotect calls
+ * are harmless.  MAP_ALIGNED is honored: libc's startup stack mmap asks
+ * for a 4 MB region at 2 MB alignment and rejects anything else.
  */
 static int
-i486_mmap(struct wasm_i486_task *t, uint32_t len, uint32_t flags)
+i486_mmap(struct wasm_i486_task *t, uint32_t addr, uint32_t len,
+    uint32_t prot, uint32_t flags, int fd, uint32_t off)
 {
+	struct i486_mem *m = &t->vm.m;
 	uint32_t va, al;
 	unsigned lg = (flags >> 24) & 0xff;
+	uint8_t *h;
 
-	al = lg > 12 ? 1u << lg : 0x1000u;
 	len = (len + 0xfff) & ~0xfff;
-	va = (t->vm.mmap_cur + al - 1) & ~(al - 1);
-	if (len == 0 || va + len > t->vm.mmap_end)
+	if (len == 0)
+		return -EINVAL;
+
+	if (flags & MAP_FIXED) {
+		va = addr & ~0xfffu;
+	} else {
+		al = lg > 12 ? 1u << lg : 0x1000u;
+		va = (t->vm.mmap_cur + al - 1) & ~(al - 1);
+		if (va + len > t->vm.mmap_end)
+			return -ENOMEM;
+		t->vm.mmap_cur = va + len;
+	}
+	h = i486_h(m, va);
+	if (h == NULL || i486_h(m, va + len - 1) == NULL)
 		return -ENOMEM;
-	t->vm.mmap_cur = va + len;
-	memset(i486_h(&t->vm.m, va), 0, len);
+	memset(h, 0, len);
+
+	if (fd >= 0) {
+		struct file *fp = fd_getfile(fd);
+		size_t resid = 0;
+		int error;
+
+		if (fp == NULL || fp->f_type != DTYPE_VNODE) {
+			if (fp != NULL)
+				fd_putfile(fd);
+			return -EINVAL;
+		}
+		error = vn_rdwr(UIO_READ, fp->f_vnode, h, len, (off_t)off,
+		    UIO_SYSSPACE, IO_NODELOCKED, kauth_cred_get(), &resid,
+		    curlwp);
+		fd_putfile(fd);
+		if (error != 0)
+			return -error;
+		/* bytes past EOF stay zero (segment bss tail) */
+	}
 	return (int)va;
 }
 
@@ -435,7 +475,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
 		if (w == NULL)
 			goto efault;
-		rv = i486_mmap(t, w[1], w[3]);
+		rv = i486_mmap(t, w[0], w[1], w[2], w[3], (int)w[4], w[6]);
 		wasm_i486_ret(vm, rv);
 		return;
 	}
@@ -469,7 +509,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 			return;
 		}
 		if (t->lwpctl_va == 0) {
-			rv = i486_mmap(t, 8, 0);
+			rv = i486_mmap(t, 0, 8, 0, 0, -1, 0);
 			if (rv < 0) {
 				wasm_i486_ret(vm, rv);
 				return;
@@ -830,7 +870,8 @@ efault:
  */
 static int
 i486_build_stack(struct wasm_i486_task *t, char *const *argv,
-    char *const *envp, uint32_t phdr_va, uint32_t entry, uint16_t phnum)
+    char *const *envp, uint32_t phdr_va, uint32_t entry, uint16_t phnum,
+    uint32_t ld_base, uint32_t run_entry)
 {
 	struct i486_mem *m = &t->vm.m;
 	uint32_t strp[I486_ARGC_MAX], estrp[I486_ENVC_MAX];
@@ -879,10 +920,10 @@ i486_build_stack(struct wasm_i486_task *t, char *const *argv,
 	q[n++] = 3;			q[n++] = phdr_va;	/* AT_PHDR */
 	q[n++] = 4;			q[n++] = 32;	/* AT_PHENT */
 	q[n++] = 5;			q[n++] = phnum;	/* AT_PHNUM */
-	q[n++] = 7;			q[n++] = 0;	/* AT_BASE */
+	q[n++] = 7;			q[n++] = ld_base;	/* AT_BASE */
 	q[n++] = 9;			q[n++] = entry;	/* AT_ENTRY */
 	q[n++] = 6;			q[n++] = 4096;	/* AT_PAGESZ */
-	q[n++] = 11;			q[n++] = m->vbase + m->size;
+	q[n++] = 13;			q[n++] = m->vbase + m->size;
 							/* AT_STACKBASE */
 	q[n++] = 0;			q[n++] = 0;	/* AT_NULL */
 
@@ -908,7 +949,7 @@ i486_build_stack(struct wasm_i486_task *t, char *const *argv,
 	}
 	t->vm.s.regs[R_EAX] = 0;
 	t->vm.s.regs[R_EBP] = 0;
-	t->vm.s.eip = entry;
+	t->vm.s.eip = run_entry;
 	t->vm.s.eflags = 0;
 	return 0;
 }
@@ -930,6 +971,65 @@ i486_phdr_va(const Elf32_Ehdr *eh, const Elf32_Phdr *ph)
 }
 
 /*
+ * Load the ELF interpreter (ld.elf_so) named by `path` into the task's
+ * region, above the main program's brk reserve.  Sets *basep to its load
+ * address (AT_BASE) and *entryp to its entry point.  The interpreter is
+ * ET_DYN: its PT_LOAD p_vaddrs are relative and biased by the base.  The
+ * shared libraries it later file-backed-mmaps land above it in the arena.
+ */
+static int
+i486_load_interp(struct wasm_i486_task *t, const char *path,
+    uint32_t *basep, uint32_t *entryp)
+{
+	const Elf32_Ehdr *eh;
+	const Elf32_Phdr *ph;
+	void *buf;
+	size_t size;
+	uint32_t base, maxend = 0;
+	uint8_t *region = t->vm.m.hbase;
+	int i, error;
+
+	error = wasm_read_file(path, &buf, &size);
+	if (error != 0) {
+		printf("i486: interp %s read error %d\n", path, error);
+		return error;
+	}
+	eh = buf;
+	if (size < sizeof(*eh) || memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+	    eh->e_ident[EI_CLASS] != ELFCLASS32 ||
+	    eh->e_machine != EM_386 || eh->e_type != ET_DYN) {
+		printf("i486: interp %s not ET_DYN ELF32/EM_386\n", path);
+		kmem_free(buf, size);
+		return EFTYPE;
+	}
+	base = (t->break_max + 0xffff) & ~(uint32_t)0xffff;
+	ph = (const Elf32_Phdr *)((const uint8_t *)buf + eh->e_phoff);
+	for (i = 0; i < eh->e_phnum; i++) {
+		uint32_t va;
+
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		va = base + ph[i].p_vaddr;
+		if (va < base || va + ph[i].p_memsz > t->vm.mmap_end ||
+		    ph[i].p_offset + ph[i].p_filesz > size ||
+		    ph[i].p_filesz > ph[i].p_memsz) {
+			kmem_free(buf, size);
+			return EFTYPE;
+		}
+		memcpy(region + (va - I486_GUEST_BASE),
+		    (const uint8_t *)buf + ph[i].p_offset, ph[i].p_filesz);
+		if (va + ph[i].p_memsz > maxend)
+			maxend = va + ph[i].p_memsz;
+	}
+	kmem_free(buf, size);
+	*basep = base;
+	*entryp = base + eh->e_entry;
+	t->vm.mmap_cur = (maxend + 0xfff) & ~(uint32_t)0xfff;
+	printf("i486: interp %s base=%#x entry=%#x\n", path, base, *entryp);
+	return 0;
+}
+
+/*
  * Load image segments + TLS template into the task's region and set
  * up the initial stack.  Shared by load and execve-reload.
  */
@@ -942,6 +1042,7 @@ i486_setup(struct wasm_i486_task *t, const void *image, size_t size,
 	uint8_t *region = t->vm.m.hbase;
 	uint32_t maxend = 0;
 	uint32_t phdr_va, entry;
+	uint32_t ld_base, run_entry;
 	/* static-pie (ET_DYN) images link at 0: bias them into the region */
 	const uint32_t load_bias =
 	    (eh->e_type == ET_DYN) ? I486_GUEST_BASE : 0;
@@ -989,13 +1090,33 @@ i486_setup(struct wasm_i486_task *t, const void *image, size_t size,
 	t->break_max = t->vm.img_end + I486_BRK_RESERVE;
 	if (t->break_max > t->vm.m.vbase + t->vm.m.size - (2u << 20))
 		t->break_max = t->vm.m.vbase + t->vm.m.size - (2u << 20);
-	t->vm.mmap_cur = t->break_max;
 	t->vm.mmap_end = t->vm.m.vbase + t->vm.m.size - (2u << 20);
 	t->lwpctl_va = 0;
 
-	if (i486_build_stack(t, argv, envp, phdr_va, entry, eh->e_phnum) != 0)
+	/*
+	 * Static (no PT_INTERP): start at the program's own entry and let
+	 * the whole arena above the brk reserve serve anonymous mmap.
+	 * Dynamic: load ld.elf_so above the brk reserve and start there;
+	 * ld.elf_so reads the auxv (AT_PHDR/AT_ENTRY name the program,
+	 * AT_BASE names itself) then file-backed-mmaps each DT_NEEDED
+	 * library into the arena above it.
+	 */
+	ld_base = 0;
+	run_entry = entry;
+	t->vm.mmap_cur = t->break_max;
+	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_INTERP)
+			continue;
+		if (i486_load_interp(t, (const char *)image + ph[i].p_offset,
+		    &ld_base, &run_entry) != 0)
+			return EFTYPE;
+		break;
+	}
+
+	if (i486_build_stack(t, argv, envp, phdr_va, entry, eh->e_phnum,
+	    ld_base, run_entry) != 0)
 		return ENOMEM;
-	if (i486_h(&t->vm.m, entry) == NULL)
+	if (i486_h(&t->vm.m, run_entry) == NULL)
 		return EFTYPE;
 	/* verify the copied segments survived the module read */
 	ph = (const Elf32_Phdr *)((const uint8_t *)image + eh->e_phoff);

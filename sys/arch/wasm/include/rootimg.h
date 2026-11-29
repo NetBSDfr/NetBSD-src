@@ -42,13 +42,16 @@
  * MEMORY_DISK_HOOKS).  The host loader parses the two constants below
  * out of this header, so this file is the single source of truth.
  *
- * The current image is the 'rescueroot' GPT partition of
- * ~/src/smolBSD/images/rescue-amd64.img (a plain FFSv1 filesystem
- * whose superblock sits at SBLOCK_UFS1 of the partition itself).
+ * WASM_ROOTIMG_SIZE is the size of the staging REGION (and of md0),
+ * not of any particular image: the host writes the image at the base
+ * and leaves the rest zero, so a small FFS (the 19MB 'rescueroot'
+ * partition) and a large one (the 511MB 'baseroot' partition of
+ * base-i386.img) both mount on the same fixed md0 -- FFS only ever
+ * reads fs_size blocks.  md0 is therefore 512MB for every image.
  */
 
 #define	WASM_ROOTIMG_ADDR	0x18000000u	/* 384MB into linear memory */
-#define	WASM_ROOTIMG_SIZE	0x01300000u	/* 19922944 bytes */
+#define	WASM_ROOTIMG_SIZE	0x20000000u	/* 512MB staging region */
 
 /*
  * The rest of the wasm32 flat address map.  There is no MMU: every
