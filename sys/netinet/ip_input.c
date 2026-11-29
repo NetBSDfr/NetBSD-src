@@ -244,6 +244,9 @@ struct mowner ip_tx_mowner = MOWNER_INIT("internet", "tx");
 
 static void		ipintr(void *);
 static void		ip_input(struct mbuf *, struct ifnet *);
+#ifdef WASM_EPOCH_NETISR
+void			ip_input_drain(void);
+#endif
 static void		ip_forward(struct mbuf *, int, struct ifnet *);
 static bool		ip_dooptions(struct mbuf *);
 static int		ip_rtaddr(struct in_addr, struct in_addr *);
@@ -414,6 +417,43 @@ ipintr(void *arg __unused)
 	}
 	SOFTNET_KERNEL_UNLOCK_UNLESS_NET_MPSAFE();
 }
+
+#ifdef WASM_EPOCH_NETISR
+/*
+ * Drain the IPv4 input queue in the caller's context.  The WebAssembly
+ * "epoch" model runs no softints: looutput enqueues loopback frames to
+ * ip_pktq for the softnet task, which never runs, so without this a
+ * loopback packet would never reach ip_input and all loopback traffic
+ * (TCP handshake, ping, ...) would stall.  The wasm syscall shim calls
+ * this at the syscall boundary with the kernel lock held (NET_MPSAFE is
+ * off, the same context softnet uses).  ip_input -> tcp_output ->
+ * looutput re-enqueues, so loop until empty: one call finishes a full
+ * loopback round-trip.
+ */
+void
+ip_input_drain(void)
+{
+	struct mbuf *m;
+
+	if (ip_pktq == NULL)	/* before ip_init */
+		return;
+	while ((m = pktq_dequeue(ip_pktq)) != NULL) {
+		struct ifnet *ifp;
+		struct psref psref;
+
+		ifp = m_get_rcvif_psref(m, &psref);
+		if (__predict_false(ifp == NULL)) {
+			IP_STATINC(IP_STAT_IFDROP);
+			m_freem(m);
+			continue;
+		}
+
+		ip_input(m, ifp);
+
+		m_put_rcvif_psref(ifp, &psref);
+	}
+}
+#endif
 
 /*
  * IP input routine.  Checksum and byte swap header.  If fragmented

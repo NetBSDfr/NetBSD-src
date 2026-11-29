@@ -24,6 +24,23 @@ options		MEMORY_DISK_HOOKS
 options		MEMORY_DISK_DYNAMIC
 pseudo-device	md
 
+#
+# TCP/IP.  options INET compiles the inet (PF_INET) domain and the whole
+# netinet stack; pseudo-device loop gives lo0 so the stack has an interface
+# to attach to and a working localhost (127.0.0.1).  A host-bridged virtual
+# NIC (frames to/from a host import) comes next to give the VM a routable
+# address; loopback first proves the stack links and runs on wasm32.
+#
+options		INET
+pseudo-device	loop
+#
+# The epoch model runs no softints, so ip_pktq (filled by looutput) is
+# never drained by the softnet task.  This option compiles ip_input_drain()
+# in netinet/ip_input.c, which the wasm syscall shim calls at the syscall
+# boundary to keep loopback traffic flowing.
+#
+options		WASM_EPOCH_NETISR
+
 file-system	FFS
 file-system	TMPFS
 

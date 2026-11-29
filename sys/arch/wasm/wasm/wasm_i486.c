@@ -84,6 +84,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/module.h>
 #include <sys/uio.h>
 #include <sys/socket.h>
+#include <sys/sockio.h>
+#include <net/if.h>
 #include <sys/vnode.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
@@ -235,6 +237,7 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS_bind]		= I486_PTR(1),
 	[SYS_connect]		= I486_PTR(1),
 	[SYS_accept]		= I486_PTR(1) | I486_PTR(2),
+	[SYS_paccept]		= I486_PTR(1) | I486_PTR(2) | I486_PTR(3),
 	[SYS_sendto]		= I486_PTR(1) | I486_PTR(4),
 	[SYS_recvfrom]		= I486_PTR(1) | I486_PTR(4) | I486_PTR(5),
 	[SYS_getsockname]	= I486_PTR(1) | I486_PTR(2),
@@ -793,6 +796,42 @@ wasm_i486_syscall(struct i486_vm *vm)
 		if (w == NULL)
 			goto efault;
 		p = w[2] != 0 ? i486_h(&vm->m, w[2]) : NULL;
+
+		/*
+		 * Network interface ioctls (group 'i': SIOC*) drive the real
+		 * interface and inet stack.  The data pointer is a guest
+		 * address; hand the kernel the host pointer its memcpy-based
+		 * copyin/copyout can use.  SIOCGIFCONF carries a nested guest
+		 * pointer (ifc_req) that the kernel copyouts ifreq records
+		 * into, so translate it too and restore the guest value after.
+		 */
+		if (((w[1] >> 8) & 0xff) == 'i') {
+			uint32_t guest_req = 0;
+
+			if (w[2] != 0 && p == NULL)
+				goto efault;
+			if (w[1] == SIOCGIFCONF && p != NULL) {
+				struct ifconf *ifc = (struct ifconf *)p;
+
+				guest_req = (uint32_t)(uintptr_t)ifc->ifc_req;
+				if (guest_req != 0) {
+					void *hr = i486_h(&vm->m, guest_req);
+
+					if (hr == NULL)
+						goto efault;
+					ifc->ifc_req = hr;
+				}
+			}
+			args[0] = w[0];
+			args[1] = w[1];
+			args[2] = (uint32_t)(uintptr_t)p;
+			rv = wasm_user_svc(SYS_ioctl, (int)(uintptr_t)args);
+			if (w[1] == SIOCGIFCONF && guest_req != 0)
+				((struct ifconf *)p)->ifc_req =
+				    (void *)(uintptr_t)guest_req;
+			wasm_i486_ret(vm, rv);
+			return;
+		}
 		switch (w[1]) {
 		case 0x402c7413u:		/* TIOCGETA */
 			if (p == NULL) {

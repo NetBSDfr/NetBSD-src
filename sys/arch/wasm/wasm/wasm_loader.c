@@ -84,6 +84,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/socketvar.h>
+#include <net/if.h>
 
 #include <uvm/uvm_extern.h>
 
@@ -173,6 +175,26 @@ wasm_sock_svc_p(int nr)
 	default:
 		return false;
 	}
+}
+
+/* netinet/ip_input.c, compiled under WASM_EPOCH_NETISR (see WASM config). */
+void	ip_input_drain(void);
+
+/*
+ * Drain the IPv4 input queue.  looutput does not deliver loopback frames
+ * inline: it enqueues them to ip_pktq for the softnet task.  The epoch
+ * model runs no softints, so without this a loopback packet never reaches
+ * ip_input and any loopback traffic (a TCP handshake, ping, nc...) stalls
+ * forever.  Called at the syscall boundary with the kernel lock held (the
+ * same context softnet would use, NET_MPSAFE off).  ip_input -> tcp_output
+ * -> looutput re-enqueues, so ip_input_drain loops until empty: one call
+ * finishes a full loopback round-trip.
+ */
+static void
+wasm_net_drain(void)
+{
+
+	ip_input_drain();
 }
 
 /* wasm_callin.s: call_indirect into the user module's _start */
@@ -1204,6 +1226,9 @@ wasm_user_svc(int nr, int argp)
 	/* Keep the host-backed clock's timehands fresh (see clock.c). */
 	wasm_clock_tick();
 
+	/* Flush loopback frames queued by earlier syscalls (see drain). */
+	wasm_net_drain();
+
 	if (wasm_sock_trace && wasm_sock_svc_p(nr))
 		printf("[sock] pid %d svc %d enter\n",
 		    (int)curlwp->l_proc->p_pid, nr);
@@ -1500,6 +1525,16 @@ wasm_user_svc(int nr, int argp)
 		error = 0;
 		break;
 	/*
+	 * ioctl: the i486 shim (wasm_i486_syscall) handles the tty ioctls
+	 * itself (nullcons has no termios) and routes the network family
+	 * (group 'i': SIOC*) here with the data pointer already translated
+	 * to a host address.  sys_ioctl -> ifioctl/in_control drives the
+	 * real interface and inet stack (lo0, SIOCSIFADDR, SIOCGIFCONF...).
+	 */
+	case SYS_ioctl:
+		error = sys_ioctl(l, uap, &rv);
+		break;
+	/*
 	 * Unix-domain sockets, kqueue, pipe2 and getvfsstat: pass the
 	 * (already pointer-translated) args struct straight to the kernel.
 	 * The kernel's socket layer (uipc_socket + uipc_usrreq) and event
@@ -1519,9 +1554,73 @@ wasm_user_svc(int nr, int argp)
 	case SYS_connect:
 		error = sys_connect(l, uap, &rv);
 		break;
-	case SYS_accept:
-		error = sys_accept(l, uap, &rv);
+	/*
+	 * Blocking accept (accept/paccept): the epoch model cannot cv_sleep
+	 * in sowait (no runnable LWP wakes the slice), so put the listening
+	 * socket in non-blocking mode (SS_NBIO -- do_sys_accept checks the
+	 * socket state, not the file flag) and probe; on EWOULDBLOCK suspend
+	 * in the host (WASM_BLOCK) so the peer child can run and connect,
+	 * then retry -- the same shape as poll/read.  The accepted socket is
+	 * left blocking by do_sys_accept (clrflags clears FNONBLOCK), so no
+	 * fixup is needed there.  NetBSD nc uses paccept (svc 456); its
+	 * sigmask is dropped (no async signals in the epoch model) to avoid
+	 * sigsuspendsetup, which assumes a preemptive scheduler.
+	 */
+	case SYS_accept: case SYS_paccept: {
+		const struct sys_accept_args *aa = uap;
+		struct sys_paccept_args pa;
+		const void *kua = uap;
+		int fd = SCARG(aa, s);
+		file_t *fp;
+		struct socket *so;
+		short sostate;
+
+		if (nr == SYS_paccept) {
+			pa = *(const struct sys_paccept_args *)uap;
+			SCARG(&pa, mask) = NULL;
+			kua = &pa;
+		}
+		for (;;) {
+			fp = fd_getfile(fd);
+			if (fp == NULL) {
+				error = EBADF;
+				break;
+			}
+			if (fp->f_type != DTYPE_SOCKET) {
+				fd_putfile(fd);
+				error = ENOTSOCK;
+				break;
+			}
+			so = fp->f_socket;
+			solock(so);
+			sostate = so->so_state;
+			so->so_state |= SS_NBIO;
+			sounlock(so);
+			fd_putfile(fd);
+
+			error = (nr == SYS_paccept)
+			    ? sys_paccept(l,
+				(const struct sys_paccept_args *)kua, &rv)
+			    : sys_accept(l, aa, &rv);
+
+			fp = fd_getfile(fd);
+			if (fp != NULL) {
+				so = fp->f_socket;
+				solock(so);
+				so->so_state = sostate;
+				sounlock(so);
+				fd_putfile(fd);
+			}
+			if (error != EWOULDBLOCK || wasm_jspi == 0)
+				break;
+			if (wasm_concurrency && wasm_current_child >= 0) {
+				wasm_children[wasm_current_child].c_block = 1;
+				return WASM_BLOCK;
+			}
+			wasm_host_wait(WASM_WAIT_CHILD);
+		}
 		break;
+	}
 	case SYS_sendto:
 		error = sys_sendto(l, uap, &rv);
 		break;
