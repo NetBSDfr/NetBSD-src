@@ -352,6 +352,30 @@ wasm_proc_fork(struct proc *p1, int copyfds)
 	p2->p_vmspace->vm_refcnt++;
 	p2->p_md = p1->p_md;
 	p2->p_stat = SACTIVE;
+	/*
+	 * Give the child a single synthetic idle LWP.  The wasm epoch model
+	 * runs every guest as one real lwp0 retargeted via curlwp->l_proc, so
+	 * a forked child would otherwise be an SACTIVE proc with an empty
+	 * p_lwps list.  libkvm's kvm_getlwps() then returns a non-NULL
+	 * zero-length array and ps/top report "Inconsistent LWP state" (plus
+	 * garbage CPU/STARTED columns).  This LWP is never scheduled: it is
+	 * not on any run queue and not in alllwp, and SYS_kill is a no-op in
+	 * the wasm loader, so nothing can make it runnable.  l_cpu/l_mutex are
+	 * copied from curlwp (single CPU; lwp_ctor makes l_mutex the per-CPU
+	 * spc_lwplock) so fill_lwp()/lwp_eprio() work without a real LWP.
+	 */
+	{
+		struct lwp *l = kmem_alloc(sizeof(*l), KM_SLEEP);
+
+		memset(l, 0, sizeof(*l));
+		l->l_proc = p2;
+		l->l_lid = p2->p_pid;
+		l->l_stat = LSSLEEP;
+		l->l_flag = LW_SINTR;	/* ps shows 'S' (interruptible), not 'D' */
+		l->l_cpu = curlwp->l_cpu;
+		l->l_mutex = curlwp->l_mutex;
+		LIST_INSERT_HEAD(&p2->p_lwps, l, l_sibling);
+	}
 	mutex_enter(&proc_lock);
 	/*
 	 * Join the parent's process group, exactly as fork1() does
@@ -692,6 +716,15 @@ wasm_child_reap(struct wasm_child *c)
 	cv_destroy(&p->p_waitcv);
 	cv_destroy(&p->p_lwpcv);
 	mutex_obj_free(p->p_lock);
+	/* Free the synthetic idle LWP created in wasm_proc_fork(). */
+	{
+		struct lwp *l;
+
+		while ((l = LIST_FIRST(&p->p_lwps)) != NULL) {
+			LIST_REMOVE(l, l_sibling);
+			kmem_free(l, sizeof(*l));
+		}
+	}
 	proc_free_pid(p->p_pid);
 	proc_free_mem(p);
 	memset(c, 0, sizeof(*c));
