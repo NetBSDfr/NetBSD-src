@@ -921,8 +921,6 @@ wasm_run_child(int32_t idx)
 	if (g == 0)
 		c->c_exitcode = c->c_rv;
 	c->c_proc->p_stat = SZOMB;
-	printf("wasm: pid %d exited with %d%s\n", (int)c->c_proc->p_pid,
-	    c->c_exitcode, g ? " (exit)" : "");
 	return 0;
 }
 
