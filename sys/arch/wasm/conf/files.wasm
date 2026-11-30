@@ -31,6 +31,14 @@ file	arch/wasm/wasm/ptrace.c
 file	arch/wasm/wasm/syscall.c
 
 #
+# Paravirtual network: wio0 carries raw IPv4 to the JS host.  Always
+# compiled; attaches only when the host advertises net (host.net_enabled),
+# so the default demo has no wio0 and is unchanged.
+#
+defpseudo wio:			ifnet
+file	arch/wasm/wasm/if_wio.c			wio
+
+#
 # wasm32 userland: binfmt handler plus the programs linked into the
 # module (the filesystem holds 32-byte stubs naming them).
 #

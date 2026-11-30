@@ -180,6 +180,9 @@ wasm_sock_svc_p(int nr)
 /* netinet/ip_input.c, compiled under WASM_EPOCH_NETISR (see WASM config). */
 void	ip_input_drain(void);
 
+/* arch/wasm/wasm/if_wio.c: move host-delivered inbound packets onto ip_pktq. */
+void	wio_rx_drain(void);
+
 /*
  * Drain the IPv4 input queue.  looutput does not deliver loopback frames
  * inline: it enqueues them to ip_pktq for the softnet task.  The epoch
@@ -194,6 +197,8 @@ static void
 wasm_net_drain(void)
 {
 
+	/* Host-delivered inbound packets first, then run the input queue. */
+	wio_rx_drain();
 	ip_input_drain();
 }
 
@@ -1551,9 +1556,90 @@ wasm_user_svc(int nr, int argp)
 	case SYS_listen:
 		error = sys_listen(l, uap, &rv);
 		break;
-	case SYS_connect:
-		error = sys_connect(l, uap, &rv);
+	case SYS_connect: {
+		/*
+		 * Blocking connect: the epoch model cannot cv_sleep in
+		 * sowait (no runnable LWP wakes the slice), and the SYN-ACK
+		 * from the host bridge only reaches the guest when the
+		 * slice re-enters a syscall (wasm_net_drain).  So initiate
+		 * the connect non-blocking (SS_NBIO -> EINPROGRESS) and,
+		 * while the handshake is in flight, end the slice
+		 * (WASM_BLOCK) so the host runs the bridge and re-runs us;
+		 * on re-entry poll the socket state until it is connected
+		 * or has failed.  A loopback connect completes inside the
+		 * first sys_connect (error==0) and returns immediately, so
+		 * the existing loopback path is unchanged.
+		 */
+		const struct sys_connect_args *ca = uap;
+		int fd = SCARG(ca, s);
+		file_t *fp;
+		struct socket *so;
+
+		for (;;) {
+			short sostate;
+			int err;
+
+			fp = fd_getfile(fd);
+			if (fp == NULL) {
+				error = EBADF;
+				break;
+			}
+			if (fp->f_type != DTYPE_SOCKET) {
+				fd_putfile(fd);
+				error = ENOTSOCK;
+				break;
+			}
+			so = fp->f_socket;
+			solock(so);
+			if (so->so_state & SS_ISCONNECTED) {
+				err = so->so_error;
+				so->so_error = 0;
+				sounlock(so);
+				fd_putfile(fd);
+				error = err;		/* 0 on success */
+				rv = 0;
+				break;
+			}
+			if (so->so_state & SS_ISCONNECTING) {
+				err = so->so_error;	/* failure so far? */
+				if (err != 0) {
+					so->so_error = 0;
+					sounlock(so);
+					fd_putfile(fd);
+					error = err;
+					break;
+				}
+				sounlock(so);
+				fd_putfile(fd);
+			} else {
+				/* fresh: initiate non-blocking */
+				sostate = so->so_state;
+				so->so_state |= SS_NBIO;
+				sounlock(so);
+				fd_putfile(fd);
+				error = sys_connect(l, uap, &rv);
+				fp = fd_getfile(fd);
+				if (fp != NULL) {
+					so = fp->f_socket;
+					solock(so);
+					so->so_state &= ~SS_NBIO;
+					(void)sostate;
+					sounlock(so);
+					fd_putfile(fd);
+				}
+				if (error == 0 ||
+				    (error != EINPROGRESS &&
+				     error != EWOULDBLOCK))
+					break;
+			}
+			if (wasm_concurrency && wasm_current_child >= 0) {
+				wasm_children[wasm_current_child].c_block = 1;
+				return WASM_BLOCK;
+			}
+			wasm_host_wait(WASM_WAIT_CHILD);
+		}
 		break;
+	}
 	/*
 	 * Blocking accept (accept/paccept): the epoch model cannot cv_sleep
 	 * in sowait (no runnable LWP wakes the slice), so put the listening

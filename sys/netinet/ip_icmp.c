@@ -697,7 +697,18 @@ freeit:
 void
 icmp_input(struct mbuf *m, int off, int proto)
 {
+#ifdef WASM_EPOCH_NETISR
+	/*
+	 * The WebAssembly "epoch" model runs no workqueues: wqinput_input
+	 * would queue this to a work item that never executes, so ICMP
+	 * (echo replies, unreachable, ...) would stall.  Process inline;
+	 * the syscall shim calls ip_input_drain with the kernel lock held
+	 * and NET_MPSAFE off, the same context wqinput_work would run in.
+	 */
+	_icmp_input(m, off, proto);
+#else
 	wqinput_input(icmp_wqinput, m, off, proto);
+#endif
 }
 
 /*

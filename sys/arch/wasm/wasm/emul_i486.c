@@ -1656,9 +1656,14 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 			break;
 
 		case 0xc2:				/* ret imm16 */
-			s->eip = pop32(vm);
+			/* Fetch the imm16 operand from the instruction
+			 * stream BEFORE overwriting eip with the return
+			 * address: fetch16 reads at eip, so doing it after
+			 * the pop would read the caller's code as the
+			 * cleanup amount and corrupt esp. */
 			if (fetch16(vm, &v))
 				return I486_FAULT;
+			s->eip = pop32(vm);
 			s->regs[R_ESP] += v;
 			break;
 		case 0xc3:				/* ret */

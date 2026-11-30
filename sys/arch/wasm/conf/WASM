@@ -27,12 +27,14 @@ pseudo-device	md
 #
 # TCP/IP.  options INET compiles the inet (PF_INET) domain and the whole
 # netinet stack; pseudo-device loop gives lo0 so the stack has an interface
-# to attach to and a working localhost (127.0.0.1).  A host-bridged virtual
-# NIC (frames to/from a host import) comes next to give the VM a routable
-# address; loopback first proves the stack links and runs on wasm32.
+# to attach to and a working localhost (127.0.0.1).  pseudo-device wio adds
+# wio0, a paravirtual point-to-point NIC that bridges raw IPv4 packets to
+# the JS host; it attaches only when the host advertises net, so the
+# default demo still has just lo0.
 #
 options		INET
 pseudo-device	loop
+pseudo-device	wio
 #
 # The epoch model runs no softints, so ip_pktq (filled by looutput) is
 # never drained by the softnet task.  This option compiles ip_input_drain()
