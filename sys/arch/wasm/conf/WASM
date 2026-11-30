@@ -13,6 +13,12 @@ config	netbsd	root on md0a type ffs
 pseudo-device	nullcons
 options		CONSDEVNAME="nullcons"
 
+# Pseudo-terminals: tty_ptm.c provides /dev/ptmx (Unix98 ptm multiplexer)
+# and the pts slave side, required by tmux (and any program that forks a
+# command onto a fresh pty).  The tty core (tty.c/tty_subr.c/tty_tty.c) is
+# always compiled; this pulls in the pty/ptm drivers.
+pseudo-device	pty
+
 #
 # Root filesystem: a raw FFS image staged into linear memory by the
 # host loader (see arch/wasm/include/rootimg.h); md(4) with the
@@ -45,6 +51,10 @@ options		WASM_EPOCH_NETISR
 
 file-system	FFS
 file-system	TMPFS
+# ptyfs backs /dev/pts: it provides the ptm handler that allocates a pty
+# master on /dev/ptmx open and auto-creates the matching /dev/pts/N slave
+# node (grantpt/unlockpt), which tmux needs to put a pane on a pty.
+file-system	PTYFS
 
 # Print kernel boot time (ms) before entering uvm_scheduler().
 options		BOOT_DURATION

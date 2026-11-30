@@ -11,6 +11,13 @@ machine		wasm
 
 include 	"conf/std"	# MI standard options
 
+# Process/file table sizing.  The default maxusers 0 yields
+# NPROC = 20 + 16*maxusers = 20, so kern.maxproc is 20 -- far too few for
+# tmux, which forks a server plus a shell per pane plus commands.  maxusers 8
+# gives NPROC 148 and maxfiles ~548; the 1GB imported linear memory makes the
+# extra static pools (NBUF, NVNODE, ...) negligible.
+maxusers	8
+
 # No execution-format support yet: the browser userland story is
 # exec_wasm32 (raweden ABI, not yet imported), ELF exec is not it.
 #

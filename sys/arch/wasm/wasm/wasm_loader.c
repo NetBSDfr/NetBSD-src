@@ -75,6 +75,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/proc.h>
 #include <sys/resourcevar.h>
 #include <sys/signalvar.h>
+#include <sys/syncobj.h>
 #include <sys/systm.h>
 #include <sys/time.h>
 #include <sys/syscall.h>
@@ -332,7 +333,14 @@ wasm_loader_run(void)
  * time, which the host scheduler guarantees.  Per-process stacks
  * (sp_run) come with multi-suspend scheduling.
  */
-#define	WASM_CHILD_MAX	8
+/* Concurrent-process slots.  Each forked/exec'd guest child occupies one
+ * slot for its whole lifetime (freed only when its parent wait()s it, see
+ * wasm_child_wait).  8 was enough for a single shell plus a pipeline but
+ * tmux needs a server, a client, a shell per pane and the commands they
+ * run, and the boot scripts leave a few unreaped slots behind -- so size
+ * it generously.  The array is ~250 B/slot; 64 slots is ~16 KB of static
+ * data, negligible against the 1 GB linear memory. */
+#define	WASM_CHILD_MAX	64
 #define	WASM_SYS_spawn	512	/* svc extension: { path, argv } */
 #define	WASM_SPAWN_ARGC_MAX	16
 
@@ -390,6 +398,8 @@ static int wasm_slice_sp;		/* SP across a throw unwind */
 
 extern int wasm_engine_guarded(void (*)(void *), void *);
 extern void wasm_engine_throw(void);
+extern int wasm_engine_depth_suspend(void);
+extern void wasm_engine_depth_resume(int);
 int	sys_getpid_with_ppid(struct lwp *, const void *, register_t *);
 int	sys_getuid(struct lwp *, const void *, register_t *);
 int	sys_getgid(struct lwp *, const void *, register_t *);
@@ -473,6 +483,17 @@ wasm_proc_fork(struct proc *p1, int copyfds)
 		l->l_flag = LW_SINTR;	/* ps shows 'S' (interruptible), not 'D' */
 		l->l_cpu = curlwp->l_cpu;
 		l->l_mutex = curlwp->l_mutex;
+		/*
+		 * A valid sync object is required: psignal() -> sigpost() calls
+		 * lwp_changepri() for a fatal signal (e.g. SIGPIPE from a
+		 * sendmsg on a closed unix socket, as tmux does), which
+		 * dereferences l_syncobj->sobj_changepri.  Left NULL by the
+		 * memset above, that indirect call traps ("null function") and
+		 * panics the guest.  sched_syncobj (the default real LWPs get)
+		 * routes to sched_changepri, which for an LSSLEEP lwp just sets
+		 * l_priority -- no run/sleep queue touched.  See kern_lwp.c.
+		 */
+		l->l_syncobj = &sched_syncobj;
 		LIST_INSERT_HEAD(&p2->p_lwps, l, l_sibling);
 	}
 	mutex_enter(&proc_lock);
@@ -906,7 +927,15 @@ wasm_run_child(int32_t idx)
 	curlwp->l_fd = c->c_proc->p_fd;
 
 	wasm_sp_save(&wasm_slice_sp);
-	g = wasm_engine_guarded(wasm_child_trampoline, c);
+	/* Run the child slice at engine-depth 0: the init epoch may be
+	 * JSPI-suspended with a stale nonzero depth, which would make the
+	 * child's cpu_switchto skip its guard and let wasm_engine_throw
+	 * escape to JS.  Restore the outer depth for the suspended epoch. */
+	{
+		int saved_depth = wasm_engine_depth_suspend();
+		g = wasm_engine_guarded(wasm_child_trampoline, c);
+		wasm_engine_depth_resume(saved_depth);
+	}
 	if (g != 0)
 		wasm_sp_restore(&wasm_slice_sp);
 	wasm_slice_sp = oldsp;

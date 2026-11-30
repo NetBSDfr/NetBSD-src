@@ -108,6 +108,33 @@ void	wasm_user_entry(void *);		/* exec_wasm32.c */
 
 static int wasm_engine_depth;
 
+/*
+ * The host runs a child slice (wasm_run_child) while the init epoch is
+ * suspended via JSPI.  wasm_engine_depth is a global left at the init
+ * epoch's depth by that suspend; a child's cpu_switchto() would then see
+ * a stale nonzero depth, take the "nested epoch" path (which sets up no
+ * wasm_engine_guarded frame), and its wasm_engine_throw() would unwind
+ * past every guard and escape to JS as an unhandled exception (crashes
+ * tmux, which forks a server and switches context).  A child slice owns a
+ * fresh epoch, so save the outer depth and run the slice at depth 0.
+ */
+int	wasm_engine_depth_suspend(void);
+int
+wasm_engine_depth_suspend(void)
+{
+	int d = wasm_engine_depth;
+
+	wasm_engine_depth = 0;
+	return d;
+}
+
+void	wasm_engine_depth_resume(int);
+void
+wasm_engine_depth_resume(int d)
+{
+	wasm_engine_depth = d;
+}
+
 struct wasm_epoch {
 	struct lwp *l;		/* this LWP's frames own the epoch */
 	struct lwp *first;	/* candidate already picked by mi_switch() */
@@ -185,8 +212,9 @@ wasm_epoch_run(void *arg)
 			 * and a global assignment survives the unwinding.
 			 */
 			wasm_curlwp = l;
-			if (wasm_engine_depth > 1)
+			if (wasm_engine_depth > 1) {
 				wasm_engine_throw();
+			}
 			return;
 		}
 

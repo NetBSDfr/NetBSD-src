@@ -94,6 +94,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/mman.h>
 #include <sys/namei.h>
 #include <sys/mount.h>
+#include <sys/conf.h>
+#include <fs/ptyfs/ptyfs.h>
 #include <sys/stat.h>
 #include <sys/vfs_syscalls.h>
 #include <dev/cons.h>
@@ -101,9 +103,21 @@ __KERNEL_RCSID(0, "$NetBSD$");
 
 #include <arch/wasm/wasm/emul_i486.h>
 
-#define	I486_REGION_SIZE	(28u << 20)
+/* Per-process guest region (text+data+bss + brk reserve + the
+ * anonymous-mmap/stack arena up to the top).  28 MB sized the kernel
+ * arena for "a shell plus a pipeline" (see pmap_bootstrap): at 28 MB only
+ * ~3 regions fit in the ~210 MB kmem carve-out of the 320 MB arena, so a
+ * second shell or tmux (server + client + a shell per pane + commands)
+ * exhausted it and fork returned ENOMEM.  20 MB keeps ~13 MB of arena
+ * above the loaded image -- enough for the dynamic i386 binaries in the
+ * demo (ksh, coreutils) to run libc startup and mmap a UTF-8 LC_CTYPE
+ * locale -- and leaves room for more concurrent processes.  Trade-off: a
+ * guest that genuinely needs >20 MB of address space (e.g. the tmux
+ * server, which mmaps the 2 MB terminfo.cdb on top of six library spans)
+ * would now fail to allocate. */
+#define	I486_REGION_SIZE	(20u << 20)
 #define	I486_GUEST_BASE		0x08048000u	/* TEXTBASE, ld(1) i386 */
-#define	I486_BRK_RESERVE	(4u << 20)
+#define	I486_BRK_RESERVE	(2u << 20)
 #define	I486_TLS_MAX		4096
 #define	I486_ARGC_MAX		16
 #define	I486_ENVC_MAX		16
@@ -1880,6 +1894,44 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 		    cn_tab->cn_dev, UIO_SYSSPACE);
 		if (e2 != 0)
 			printf("i486: mknod /dev/tty failed: %d\n", e2);
+
+		/*
+		 * Unix98 ptys for tmux (and posix_openpt/grantpt/unlockpt):
+		 * mknod /dev/ptmx (the ptm multiplexer, minor 0) and mount
+		 * ptyfs at /dev/pts.  Opening /dev/ptmx allocates a master;
+		 * grantpt()/TIOCPTMGET then has pty_grant_slave() create the
+		 * matching /dev/pts/N slave node inside the ptyfs mount.
+		 * Without these tmux's server cannot put a pane on a pty and
+		 * exits ("server exited unexpectedly").
+		 */
+		{
+			extern const struct cdevsw ptm_cdevsw;
+			struct ptyfs_args pa;
+			int ptmmaj = cdevsw_lookup_major(&ptm_cdevsw);
+
+			if (ptmmaj >= 0) {
+				e2 = do_sys_mknod(l, "/dev/ptmx",
+				    S_IFCHR | 0666, makedev(ptmmaj, 0),
+				    UIO_SYSSPACE);
+				if (e2 != 0)
+					printf("i486: mknod /dev/ptmx "
+					    "failed: %d\n", e2);
+			} else
+				printf("i486: no ptm major for /dev/ptmx\n");
+			e2 = do_sys_mkdir("/dev/pts", 0755, UIO_SYSSPACE);
+			if (e2 != 0 && e2 != EEXIST)
+				printf("i486: mkdir /dev/pts failed: %d\n",
+				    e2);
+			memset(&pa, 0, sizeof(pa));
+			pa.version = PTYFS_ARGSVERSION;
+			pa.gid = 0;
+			pa.mode = 0620;
+			e2 = do_sys_mount(l, "ptyfs", UIO_SYSSPACE, "/dev/pts",
+			    0, &pa, UIO_SYSSPACE, sizeof(pa), &rv);
+			if (e2 != 0)
+				printf("i486: mount ptyfs /dev/pts failed: "
+				    "%d\n", e2);
+		}
 	}
 
 	return 0;
