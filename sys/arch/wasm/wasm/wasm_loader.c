@@ -1506,7 +1506,31 @@ wasm_user_svc(int nr, int argp)
 		error = sys_link(l, (const struct sys_link_args *)uap, &rv);
 		break;
 	case SYS_symlink:
-		error = sys_symlink(l, (const struct sys_symlink_args *)uap, &rv);
+		error = sys_symlink(l, (const struct sys_symlink_args *)uap,
+		    &rv);
+		break;
+	case SYS_linkat:
+		error = sys_linkat(l, (const struct sys_linkat_args *)uap, &rv);
+		break;
+	case SYS_symlinkat:
+		error = sys_symlinkat(l,
+		    (const struct sys_symlinkat_args *)uap, &rv);
+		break;
+	case SYS_renameat:
+		error = sys_renameat(l,
+		    (const struct sys_renameat_args *)uap, &rv);
+		break;
+	case SYS_unlinkat:
+		error = sys_unlinkat(l,
+		    (const struct sys_unlinkat_args *)uap, &rv);
+		break;
+	case SYS_mkdirat:
+		error = sys_mkdirat(l, (const struct sys_mkdirat_args *)uap,
+		    &rv);
+		break;
+	case SYS_faccessat:
+		error = sys_faccessat(l,
+		    (const struct sys_faccessat_args *)uap, &rv);
 		break;
 	case SYS_fchmod:
 		error = sys_fchmod(l, (const struct sys_fchmod_args *)uap, &rv);

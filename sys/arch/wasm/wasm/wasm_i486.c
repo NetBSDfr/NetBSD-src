@@ -219,6 +219,16 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS_rename]		= I486_PTR(0) | I486_PTR(1),
 	[SYS_link]		= I486_PTR(0) | I486_PTR(1),
 	[SYS_symlink]		= I486_PTR(0) | I486_PTR(1),
+	/* The *at family (modern userspace: ln uses linkat, rm uses
+	 * unlinkat, ...).  Same guest!=host pointer rule; the fd args are
+	 * scalars (AT_FDCWD) and must NOT be translated, so only the path
+	 * slots carry I486_PTR. */
+	[SYS_linkat]		= I486_PTR(1) | I486_PTR(3),
+	[SYS_symlinkat]		= I486_PTR(0) | I486_PTR(2),
+	[SYS_renameat]		= I486_PTR(1) | I486_PTR(3),
+	[SYS_unlinkat]		= I486_PTR(1),
+	[SYS_mkdirat]		= I486_PTR(1),
+	[SYS_faccessat]		= I486_PTR(1),
 	[SYS_access]		= I486_PTR(0),
 	[SYS_readlink]		= I486_PTR(0) | I486_PTR(1),
 	[SYS___getcwd]		= I486_PTR(0),
