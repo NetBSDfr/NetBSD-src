@@ -635,6 +635,32 @@ i486_iovec_to_host(struct i486_vm *vm, uint32_t gva, int iovcnt,
 	return 0;
 }
 
+/*
+ * True if fd refers to a pty master or slave.  TIOCPTMGET's ptm->allocvp
+ * creates both as vnodes on the ptyfs mount, so the mount's fstype names
+ * them.  The ioctl shim routes these fds' ioctls to the real kernel so the
+ * pty's tty layer handles termios, window size and the controlling-terminal
+ * state; the nullcons console and every other fd keep the shim's emulation.
+ */
+static bool
+i486_fd_is_ptyfs(int fd)
+{
+	struct file *fp;
+	bool r = false;
+
+	if (fd < 0)
+		return false;
+	fp = fd_getfile(fd);
+	if (fp != NULL) {
+		struct vnode *vp = fp->f_vnode;
+		if (vp != NULL && vp->v_mount != NULL &&
+		    strcmp(vp->v_mount->mnt_stat.f_fstypename, "ptyfs") == 0)
+			r = true;
+		fd_putfile(fd);
+	}
+	return r;
+}
+
 static void
 wasm_i486_syscall(struct i486_vm *vm)
 {
@@ -878,6 +904,52 @@ wasm_i486_syscall(struct i486_vm *vm)
 			if (w[1] == SIOCGIFCONF && guest_req != 0)
 				((struct ifconf *)p)->ifc_req =
 				    (void *)(uintptr_t)guest_req;
+			wasm_i486_ret(vm, rv);
+			return;
+		}
+
+		/*
+		 * Pty ioctls must reach the real tty layer.  TIOCPTMGET on the
+		 * /dev/ptm multiplexer allocates the master/slave pair; every
+		 * ioctl on a ptyfs vnode (the master or slave) drives that
+		 * pty's termios, window size and controlling-terminal state.
+		 * Faking them (the default below) leaves libutil's struct
+		 * ptmget unfilled, so tmux's server gets a bogus pty whose
+		 * pane shell cannot wire up stdio and the server exits.  The
+		 * nullcons console is not a ptyfs vnode and never issues
+		 * TIOCPTMGET, so it keeps the emulation below unchanged.
+		 */
+		if (w[1] == 0x48087446u /* TIOCPTMGET */) {
+			/*
+			 * The /dev/ptm multiplexer node lives on the tmpfs
+			 * /dev, whose vnode ops do not dispatch device ioctls
+			 * to the cdevsw (VOP_IOCTL -> ENOSYS), so sys_ioctl
+			 * on its fd never reaches ptmioctl.  TIOCPTMGET is
+			 * the multiplexer's only job, so drive ptmioctl()
+			 * directly: it allocates the master/slave pair on the
+			 * ptyfs mount and fills struct ptmget through the
+			 * (host) data pointer.  The master and slave fds are
+			 * ptyfs vnodes, whose ioctls do dispatch, so they keep
+			 * the sys_ioctl route below.
+			 */
+			extern const struct cdevsw ptm_cdevsw;
+			int maj = cdevsw_lookup_major(&ptm_cdevsw);
+
+			if (w[2] != 0 && p == NULL)
+				goto efault;
+			rv = maj < 0 ? ENODEV :
+			    ptm_cdevsw.d_ioctl(makedev(maj, 0), w[1], p,
+			    FREAD | FWRITE, curlwp);
+			wasm_i486_ret(vm, rv == 0 ? 0 : -rv);
+			return;
+		}
+		if (i486_fd_is_ptyfs(w[0])) {
+			if (w[2] != 0 && p == NULL)
+				goto efault;
+			args[0] = w[0];
+			args[1] = w[1];
+			args[2] = (uint32_t)(uintptr_t)p;
+			rv = wasm_user_svc(SYS_ioctl, (int)(uintptr_t)args);
 			wasm_i486_ret(vm, rv);
 			return;
 		}
