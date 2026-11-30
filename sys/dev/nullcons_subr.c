@@ -37,6 +37,7 @@ __KERNEL_RCSID(0, "$NetBSD: nullcons_subr.c,v 1.13 2014/07/25 08:10:35 dholland 
 #include <sys/tty.h>
 #include <sys/file.h>
 #include <sys/conf.h>
+#include <sys/poll.h>
 #include <sys/vnode.h>
 
 #include <dev/cons.h>
@@ -48,6 +49,7 @@ cons_decl(null);
 dev_type_read(nullcndev_read);
 dev_type_ioctl(nullcndev_ioctl);
 dev_type_tty(nullcndev_tty);
+dev_type_poll(nullcndev_poll);
 
 static int	nullcons_newdev(struct consdev *);
 #ifdef __WASM
@@ -79,7 +81,11 @@ const struct cdevsw nullcn_devsw = {
 	.d_ioctl = nullcndev_ioctl,
 	.d_stop = nullstop,
 	.d_tty = nullcndev_tty,
+#ifdef __WASM
+	.d_poll = nullcndev_poll,
+#else
 	.d_poll = nopoll,
+#endif
 	.d_mmap = nommap,
 	.d_kqfilter = ttykqfilter,
 	.d_discard = nodiscard,
@@ -321,6 +327,40 @@ nullcndev_read(dev_t dev, struct uio *uio, int flag)
 	return 0;
 #else
 	return EIO;
+#endif
+}
+
+int
+nullcndev_poll(dev_t dev, int events, struct lwp *l)
+{
+#ifdef __WASM
+	int revents = 0;
+
+	/*
+	 * Ring-aware poll.  The legacy nopoll/seltrue always claimed
+	 * POLLIN|POLLOUT, so a poll() on the console reported it readable
+	 * even with an empty input ring.  tmux's libevent then fired
+	 * tty_read_callback on the passed client tty; evbuffer_read() saw
+	 * EAGAIN, returned 0, and tmux treated that as EOF and tore the
+	 * client down ("server exited unexpectedly").  Report POLLIN only
+	 * when the ring actually holds bytes (or EOF is pending so a
+	 * blocked reader wakes and sees 0).  POLLOUT is always set: console
+	 * writes never block.  No selrecord -- the wasm svc layer suspends
+	 * the epoch on a no-event poll (see SYS_poll in wasm_loader.c), so
+	 * the tty selq is never woken from here.
+	 */
+	if (events & (POLLIN | POLLRDNORM))
+		if (nullcn_in_head != nullcn_in_tail || nullcn_eof ||
+		    nullcn_eof_pending)
+			revents |= events & (POLLIN | POLLRDNORM);
+	if (events & (POLLOUT | POLLWRNORM))
+		revents |= events & (POLLOUT | POLLWRNORM);
+	if ((events & POLLHUP) != 0 && nullcn_eof)
+		revents |= POLLHUP;
+
+	return revents;
+#else
+	return seltrue(dev, events, l);
 #endif
 }
 
