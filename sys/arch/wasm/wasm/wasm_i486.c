@@ -1853,6 +1853,24 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 		SCARG(&oa, mode) = 0;
 		for (j = 0; j < 3; j++)
 			(void)sys_open(l, &oa, &rv);
+
+		/*
+		 * mknod /dev/tty.  Point it straight at the console device
+		 * rather than the ctty (major 3) indirection: the ctty driver
+		 * only resolves when the opening process has a controlling
+		 * terminal (PL_CONTROLT + s_ttyvp), which init(8) tears back
+		 * down as it re-opens the console, so /dev/tty would keep
+		 * failing ENXIO for every shell.  On this single-terminal
+		 * system /dev/tty *is* the console: open() hits nullcndev_open
+		 * (always 0), read/write reach the console ring, and the i486
+		 * shim answers the job-control ioctls (TIOCGPGRP/TIOCSPGRP) on
+		 * it.  Without this ksh warns "No controlling tty" and runs
+		 * without job control.
+		 */
+		e2 = do_sys_mknod(l, "/dev/tty", S_IFCHR | 0666,
+		    cn_tab->cn_dev, UIO_SYSSPACE);
+		if (e2 != 0)
+			printf("i486: mknod /dev/tty failed: %d\n", e2);
 	}
 
 	return 0;
