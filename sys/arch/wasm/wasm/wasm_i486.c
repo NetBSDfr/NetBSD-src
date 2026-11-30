@@ -430,7 +430,6 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 
 	if (!i486_str(vm, a[0], path, sizeof(path)))
 		return -ENAMETOOLONG;
-	printf("i486: execve %s\n", path);
 	n = 0;
 	if (a[1] != 0) {
 		for (; n < I486_ARGC_MAX; n++) {
@@ -1404,7 +1403,6 @@ i486_load_interp(struct wasm_i486_task *t, const char *path,
 	*basep = base;
 	*entryp = base + eh->e_entry;
 	t->vm.mmap_cur = (maxend + 0xfff) & ~(uint32_t)0xfff;
-	printf("i486: interp %s base=%#x entry=%#x\n", path, base, *entryp);
 	return 0;
 }
 
@@ -1547,8 +1545,6 @@ wasm_i486_load(const void *image, size_t size, char *const *argv,
 	region = kmem_alloc(I486_REGION_SIZE, KM_SLEEP);
 	if (region == NULL)
 		return NULL;
-	printf("i486: load region %u MB at %p\n", I486_REGION_SIZE >> 20,
-	    (void *)region);
 	memset(region, 0, I486_REGION_SIZE);
 
 	t = kmem_zalloc(sizeof(*t), KM_SLEEP);
@@ -1563,8 +1559,6 @@ wasm_i486_load(const void *image, size_t size, char *const *argv,
 		kmem_free(t, sizeof(*t));
 		return NULL;
 	}
-	printf("i486: loaded entry=%#x esp=%#x, %zu bytes image\n",
-	    t->vm.s.eip, t->vm.s.regs[R_ESP], size);
 	return t;
 }
 
@@ -1601,8 +1595,6 @@ wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
 	error = i486_setup(t, image, size, argv, envp);
 	if (error != 0)
 		return -error;
-	printf("i486: execve reload entry=%#x esp=%#x\n",
-	    t->vm.s.eip, t->vm.s.regs[R_ESP]);
 	return 0;
 }
 
