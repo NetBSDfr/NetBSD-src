@@ -484,6 +484,62 @@ shift_exec(struct i486_vm *vm, struct rm *rm, int sz, uint32_t cnt, int dir,
 	return rm_write(vm, rm, sz, r);
 }
 
+/*
+ * Rotate group: ROL/ROR/RCL/RCR (rm.reg 0..3).  shift_exec() only implements
+ * shl/shr/sar, so without this the rotate sub-opcodes were silently executed as
+ * shifts -- the guest libc's htons/ntohs (ror $8) became a logical right shift,
+ * zeroing the low byte of every 16-bit byte-swapped value (notably the
+ * destination port in connect(), which then hit sin_port==0 -> EADDRNOTAVAIL).
+ */
+static int
+rotate_exec(struct i486_vm *vm, struct rm *rm, int sz, uint32_t cnt, int sub)
+{
+	uint32_t v, r, m = sz_mask(sz);
+	int w = sz * 8;
+	int cf_in = (vm->s.eflags & I486_CF) ? 1 : 0;
+	int cf = 0, of = 0;
+
+	if (rm_read(vm, rm, sz, &v))
+		return -1;
+	v &= m;
+	cnt &= 0x1f;
+	if (cnt == 0)
+		return 0;
+	if (sub <= 1) {		/* ROL / ROR */
+		int c = cnt % w;
+		if (c == 0)
+			return 0;
+		if (sub == 0) {		/* ROL */
+			r = ((v << c) | (v >> (w - c))) & m;
+			cf = r & 1;
+			if (cnt == 1)
+				of = ((r >> (w - 1)) ^ cf) & 1;
+		} else {		/* ROR */
+			r = ((v >> c) | (v << (w - c))) & m;
+			cf = (r >> (w - 1)) & 1;
+			if (cnt == 1)
+				of = ((r >> (w - 1)) ^ (r >> (w - 2))) & 1;
+		}
+	} else {		/* RCL / RCR: rotate through carry, w+1 bits */
+		uint64_t full, mask1 = (1ULL << (w + 1)) - 1;
+		int c;
+		full = (((uint64_t)cf_in << w) | v) & mask1;
+		c = cnt % (w + 1);
+		if (c == 0)
+			return 0;
+		if (sub == 2)		/* RCL */
+			full = ((full << c) | (full >> (w + 1 - c))) & mask1;
+		else			/* RCR */
+			full = ((full >> c) | (full << (w + 1 - c))) & mask1;
+		cf = (full >> w) & 1;
+		r = (uint32_t)(full & m);
+	}
+	set_logic_flags(vm, r, sz);
+	vm->s.eflags = (vm->s.eflags & ~(I486_CF | I486_OF)) |
+	    (cf ? I486_CF : 0) | (of ? I486_OF : 0);
+	return rm_write(vm, rm, sz, r);
+}
+
 /* f6/f7 group: test/not/neg/mul/imul/div/idiv */
 static int
 grp_unary(struct i486_vm *vm, struct rm *rm, int sz, int sub,
@@ -1650,7 +1706,10 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 			sz = (op & 1) ? sz : 1;
 			if (fetch8(vm, &imm))
 				return I486_FAULT;
-			if (shift_exec(vm, &rm, sz, imm, rm.reg & 1,
+			if (rm.reg < 4) {
+				if (rotate_exec(vm, &rm, sz, imm, rm.reg))
+					return I486_FAULT;
+			} else if (shift_exec(vm, &rm, sz, imm, rm.reg & 1,
 			    (rm.reg & 3) == 3))
 				return I486_FAULT;
 			break;
@@ -1700,7 +1759,10 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 				return I486_FAULT;
 			sz = (op & 1) ? sz : 1;
 			imm = (op & 2) ? (s->regs[R_ECX] & 0xff) : 1;
-			if (shift_exec(vm, &rm, sz, imm, rm.reg & 1,
+			if (rm.reg < 4) {
+				if (rotate_exec(vm, &rm, sz, imm, rm.reg))
+					return I486_FAULT;
+			} else if (shift_exec(vm, &rm, sz, imm, rm.reg & 1,
 			    (rm.reg & 3) == 3))
 				return I486_FAULT;
 			break;
