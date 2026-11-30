@@ -120,12 +120,63 @@ static int nullcn_eof_pending;		/* VEOF on empty line: one read sees EOF */
 static uint8_t nullcn_line[NULLCN_LINE];
 static u_int nullcn_llen;
 
+/*
+ * Stateful console termios (44 bytes, the i386/wasm32 struct termios: 4
+ * u32 flags + cc[20] + 2 u32 speeds; ABI-identical across the two, no 64-bit
+ * fields).  The i486 shim's TIOCGETA/TIOCSETA read/write this via the
+ * accessors below, and wasm_console_input() honours ICANON/ECHO/ISIG/ICRNL
+ * from it.  Default is canonical+echo+isig, matching the line discipline's
+ * behaviour so the rescue shell is unaffected; a program that sets raw mode
+ * (ksh, tmux) now actually gets immediate, un-echoed bytes.
+ */
+#define	TIOS_IFLAG	0
+#define	TIOS_OFLAG	4
+#define	TIOS_CFLAG	8
+#define	TIOS_LFLAG	12
+static uint8_t nullcn_tios[44] = {
+	0x00, 0x07, 0x00, 0x00,		/* c_iflag = ICRNL|IXON|IXANY */
+	0x02, 0x00, 0x00, 0x00,		/* c_oflag */
+	0x17, 0x01, 0x00, 0x00,		/* c_cflag */
+	0x8e, 0x05, 0x00, 0x00,		/* c_lflag = ICANON|ISIG|ECHO|ECHOE|ECHOK|IEXTEN */
+	0x00, 0x03, 0x7f, 0x15, 0x00, 0x04,	/* cc: VINTR=^C VERASE VKILL VEOF=^D */
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,	/* cc[6..19] */
+	0x11, 0x00, 0x00, 0x00,		/* c_ispeed = 17 */
+	0x11, 0x00, 0x00, 0x00		/* c_ospeed = 17 */
+};
+
+/* termios get/set for the i486 shim (44-byte guest struct, ABI-identical) */
+void	nullcn_get_termios(void *);
+void	nullcn_set_termios(const void *);
+
+void
+nullcn_get_termios(void *dst)
+{
+
+	memcpy(dst, nullcn_tios, sizeof(nullcn_tios));
+}
+
+void
+nullcn_set_termios(const void *src)
+{
+
+	memcpy(nullcn_tios, src, sizeof(nullcn_tios));
+}
+
+/* termios flag accessors (little-endian u32 fields) */
+#define	TIOS_FLAG(off)	(*(uint32_t *)&nullcn_tios[off])
+#define	TCANON		(TIOS_FLAG(TIOS_LFLAG) & 0x00000100u)	/* ICANON */
+#define	TECHO		(TIOS_FLAG(TIOS_LFLAG) & 0x00000008u)	/* ECHO */
+#define	TISIG		(TIOS_FLAG(TIOS_LFLAG) & 0x00000080u)	/* ISIG */
+#define	TICRNL		(TIOS_FLAG(TIOS_IFLAG) & 0x00000100u)	/* ICRNL */
+
 void	nullcnputc(dev_t, int);		/* defined below */
 
 int	wasm_console_input(int);
 int	wasm_console_has_input(void);
 void	wasm_console_eof(void);
 void	wasm_fg_intr(void);		/* wasm_loader.c: interrupt fg command */
+void	nullcn_get_termios(void *);	/* console termios for the i486 shim */
+void	nullcn_set_termios(const void *);
 
 /*
  * Flush the buffered line into the input ring.  With addnl, append a
@@ -157,61 +208,72 @@ nullcn_flush_line(int addnl)
 int
 wasm_console_input(int c)
 {
-	if (c == '\r')
-		c = '\n';			/* ICRNL: Enter sends \r */
+	/* ICRNL: map the host terminal's Enter (\r) to \n. */
+	if (c == '\r' && TICRNL)
+		c = '\n';
 
-	if (c == '\n') {
-		/* End of line: echo newline, then flush the buffered line
-		 * plus the \n into the input ring so the reader gets a
-		 * complete, newline-terminated line. */
-		nullcnputc(NODEV, '\r');
-		nullcnputc(NODEV, '\n');
-		nullcn_flush_line(1);
-		return 1;
-	}
-
-	if (c == 0x03) {
-		/* VINTR (Ctrl-C): echo ^C and discard the line being typed.
-		 * The half-typed line lives only in nullcn_line and has not
-		 * been handed to the reader, so discarding it is invisible to
-		 * a blocked reader -- the next line is read fresh.  (Actually
-		 * interrupting a *running* command needs SIGINT delivery to
-		 * the guest, which the wasm epoch model does not yet do.) */
-		nullcnputc(NODEV, '^');
-		nullcnputc(NODEV, 'C');
-		nullcnputc(NODEV, '\r');
-		nullcnputc(NODEV, '\n');
+	/* ISIG: VINTR interrupts the foreground command.  In raw mode (ISIG
+	 * off) ^C is delivered to the reader as an ordinary byte instead. */
+	if (TISIG && c == 0x03) {
+		if (TECHO) {
+			nullcnputc(NODEV, '^');
+			nullcnputc(NODEV, 'C');
+			nullcnputc(NODEV, '\r');
+			nullcnputc(NODEV, '\n');
+		}
 		nullcn_llen = 0;
 		wasm_fg_intr();		/* terminate a running fg command */
 		return 1;
 	}
 
-	if (c == 0x04) {
-		/* VEOF (Ctrl-D): on an empty line, make exactly one blocked
-		 * read return 0 (EOF) so shells exit; on a partial line,
-		 * flush the bytes typed so far without a newline.  Neither
-		 * echoes anything, matching a real tty. */
+	if (!TCANON) {
+		/* Raw (non-canonical): hand every byte to the reader at once
+		 * and echo only when ECHO is set.  This is what ksh, tmux and
+		 * editline expect after TIOCSETA clears ICANON -- previously
+		 * the input stayed line-buffered and echoed regardless, so a
+		 * raw read(2) blocked until Enter and output was double-echoed. */
+		u_int next = (nullcn_in_head + 1) % NULLCN_INQ;
+		if (next != nullcn_in_tail) {
+			nullcn_inq[nullcn_in_head] = (uint8_t)c;
+			nullcn_in_head = next;
+		}
+		if (TECHO && c >= 0x20 && c < 0x7f)
+			nullcnputc(NODEV, c);
+		return 1;
+	}
+
+	/* Canonical mode: line-buffer with erase, flush on newline. */
+	if (c == '\n') {
+		if (TECHO) {
+			nullcnputc(NODEV, '\r');
+			nullcnputc(NODEV, '\n');
+		}
+		nullcn_flush_line(1);
+		return 1;
+	}
+	if (c == 0x04) {		/* VEOF */
 		if (nullcn_llen > 0)
 			nullcn_flush_line(0);
 		else
 			nullcn_eof_pending = 1;
 		return 1;
 	}
-
-	if (c == '\b' || c == 0x7f) {		/* VERASE */
+	if (c == '\b' || c == 0x7f) {	/* VERASE */
 		if (nullcn_llen > 0) {
 			nullcn_llen--;
-			nullcnputc(NODEV, '\b');
-			nullcnputc(NODEV, ' ');
-			nullcnputc(NODEV, '\b');
+			if (TECHO) {
+				nullcnputc(NODEV, '\b');
+				nullcnputc(NODEV, ' ');
+				nullcnputc(NODEV, '\b');
+			}
 		}
 		return 1;
 	}
-
-	if (c >= 0x20 && c < 0x7f) {		/* printable: echo + buffer */
+	if (c >= 0x20 && c < 0x7f) {	/* printable: echo + buffer */
 		if (nullcn_llen < NULLCN_LINE - 1)
 			nullcn_line[nullcn_llen++] = (uint8_t)c;
-		nullcnputc(NODEV, c);
+		if (TECHO)
+			nullcnputc(NODEV, c);
 	}
 	return 1;
 }

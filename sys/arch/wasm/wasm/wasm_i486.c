@@ -132,6 +132,8 @@ extern void wasm_clock_tick(void);
 extern int wasm_child_sigterm(void);
 extern void wasm_child_run_pending(void);
 extern int wasm_child_exited_count(void);
+extern void nullcn_get_termios(void *);
+extern void nullcn_set_termios(const void *);
 
 void	*wasm_i486_load(const void *, size_t, char *const *, char *const *);
 int	wasm_i486_exec(void *);
@@ -784,11 +786,10 @@ wasm_i486_syscall(struct i486_vm *vm)
 		return;
 	}
 	case SYS_ioctl: {
-		/* nullcons has no termios: fake a sane tty like the
-		 * native harness does (guest termios is 44 bytes) */
-		static const uint32_t tios[9] = {
-		    0x00000700u, 0x00000002u, 0x00000117u, 0x00008887u,
-		    0, 0, 0, 0, 17 /* ispeed */ };
+		/* Console termios is stateful in nullcons (nullcn_tios):
+		 * TIOCGETA reads it, TIOCSETA writes it, and the console line
+		 * discipline honours ICANON/ECHO/ISIG.  Guest termios is 44
+		 * bytes, ABI-identical to the kernel's (no 64-bit fields). */
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
 		uint8_t *p;
 
@@ -837,14 +838,14 @@ wasm_i486_syscall(struct i486_vm *vm)
 				wasm_i486_ret(vm, EINVAL);
 				return;
 			}
-			memset(p, 0, 44);
-			memcpy(p, tios, 16);
-			p[16 + 5] = 4;	/* VEOF ^D */
-			p[16 + 2] = 0x7f;	/* VERASE */
-			p[16 + 3] = 0x15;	/* VKILL */
-			p[16 + 1] = 3;	/* VINTR ^C */
-			memcpy(p + 36, &tios[8], 4);	/* ispeed */
-			memcpy(p + 40, &tios[8], 4);	/* ospeed */
+			nullcn_get_termios(p);
+			break;
+		case 0x802c7413u:		/* TIOCSETA */
+			if (p == NULL) {
+				wasm_i486_ret(vm, EINVAL);
+				return;
+			}
+			nullcn_set_termios(p);
 			break;
 		case 0x40047477u:		/* TIOCGPGRP */
 			/*
