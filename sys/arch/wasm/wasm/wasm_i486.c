@@ -518,17 +518,22 @@ wasm_console_set_winsize(int cols, int rows)
  * and each buffer, control data) to host addresses so the kernel's
  * sendmsg/recvmsg -- which copyin/copyout through identity memcpy -- read
  * and write the right memory.  The msghdr and its iovec array are copied
- * into caller-provided kernel locals so the guest's struct is left intact.
- * Returns 0 or an errno.
+ * out of the guest so its struct is left intact.  The iovec array lands in
+ * the caller's stack buffer when it fits, otherwise in a heap allocation
+ * reported through *heapp (the caller frees it once the syscall returns);
+ * a guest may legitimately send up to IOV_MAX segments, so a fixed stack
+ * array cannot be its only home.  Returns 0 or an errno.
  */
 static int
 i486_msghdr_to_host(struct i486_vm *vm, uint32_t gva, struct msghdr *out,
-    struct iovec *iovbuf, int iovcap)
+    struct iovec *iovbuf, int iovcap, void **heapp)
 {
 	struct msghdr *gm = (struct msghdr *)i486_h(&vm->m, gva);
-	struct iovec *giov;
+	struct iovec *giov, *dst;
+	size_t iovsz = 0;
 	int i;
 
+	*heapp = NULL;
 	if (gm == NULL)
 		return EFAULT;
 	*out = *gm;
@@ -545,59 +550,88 @@ i486_msghdr_to_host(struct i486_vm *vm, uint32_t gva, struct msghdr *out,
 			return EFAULT;
 	}
 	if (out->msg_iov != NULL && out->msg_iovlen > 0) {
-		if (out->msg_iovlen > iovcap)
+		if ((unsigned int)out->msg_iovlen > IOV_MAX)
 			return EINVAL;
 		giov = (struct iovec *)i486_h(&vm->m,
 		    (uint32_t)(uintptr_t)out->msg_iov);
 		if (giov == NULL)
 			return EFAULT;
+		iovsz = sizeof(*dst) * (size_t)out->msg_iovlen;
+		if (out->msg_iovlen <= iovcap)
+			dst = iovbuf;
+		else {
+			dst = kmem_alloc(iovsz, KM_SLEEP);
+			*heapp = dst;
+		}
 		for (i = 0; i < out->msg_iovlen; i++) {
-			iovbuf[i] = giov[i];
-			if (iovbuf[i].iov_base != NULL) {
-				iovbuf[i].iov_base = i486_h(&vm->m,
-				    (uint32_t)(uintptr_t)iovbuf[i].iov_base);
-				if (iovbuf[i].iov_base == NULL)
-					return EFAULT;
+			dst[i] = giov[i];
+			if (dst[i].iov_base != NULL) {
+				dst[i].iov_base = i486_h(&vm->m,
+				    (uint32_t)(uintptr_t)dst[i].iov_base);
+				if (dst[i].iov_base == NULL)
+					goto bad;
 			}
 		}
-		out->msg_iov = iovbuf;
+		out->msg_iov = dst;
 	}
 	return 0;
+bad:
+	if (*heapp != NULL) {
+		kmem_free(*heapp, iovsz);
+		*heapp = NULL;
+	}
+	return EFAULT;
 }
 
 /*
- * Translate a guest readv/writev iovec array: copy it into a caller-provided
- * kernel-local buffer and map each iov_base to a host address, so the
- * kernel's sys_readv/sys_writev -- which copyin/copyout through identity
- * memcpy -- read and write the right memory.  *iovpp receives the host array
- * (NULL when iovcnt <= 0).  Returns 0 or an errno.
+ * Translate a guest readv/writev iovec array: copy it out of the guest and
+ * map each iov_base to a host address, so the kernel's sys_readv/sys_writev
+ * -- which copyin/copyout through identity memcpy -- read and write the
+ * right memory.  The array lands in the caller's stack buffer when it fits,
+ * otherwise in a heap allocation reported through *heapp (the caller frees
+ * it once the syscall returns).  *iovpp receives the host array (NULL when
+ * iovcnt <= 0).  Returns 0 or an errno.
  */
 static int
 i486_iovec_to_host(struct i486_vm *vm, uint32_t gva, int iovcnt,
-    struct iovec *iovbuf, int iovcap, struct iovec **iovpp)
+    struct iovec *iovbuf, int iovcap, struct iovec **iovpp, void **heapp)
 {
-	struct iovec *giov;
+	struct iovec *giov, *dst;
+	size_t iovsz;
 	int i;
 
+	*heapp = NULL;
 	if (iovcnt <= 0) {
 		*iovpp = NULL;
 		return 0;
 	}
-	if (iovcnt > iovcap)
+	if ((unsigned int)iovcnt > IOV_MAX)
 		return EINVAL;
 	giov = (struct iovec *)i486_h(&vm->m, gva);
 	if (giov == NULL)
 		return EFAULT;
+	iovsz = sizeof(*dst) * (size_t)iovcnt;
+	if (iovcnt <= iovcap)
+		dst = iovbuf;
+	else {
+		dst = kmem_alloc(iovsz, KM_SLEEP);
+		*heapp = dst;
+	}
 	for (i = 0; i < iovcnt; i++) {
-		iovbuf[i] = giov[i];
-		if (iovbuf[i].iov_base != NULL) {
-			iovbuf[i].iov_base = i486_h(&vm->m,
-			    (uint32_t)(uintptr_t)iovbuf[i].iov_base);
-			if (iovbuf[i].iov_base == NULL)
+		dst[i] = giov[i];
+		if (dst[i].iov_base != NULL) {
+			dst[i].iov_base = i486_h(&vm->m,
+			    (uint32_t)(uintptr_t)dst[i].iov_base);
+			if (dst[i].iov_base == NULL) {
+				if (*heapp != NULL) {
+					kmem_free(*heapp, iovsz);
+					*heapp = NULL;
+				}
 				return EFAULT;
+			}
 		}
 	}
-	*iovpp = iovbuf;
+	*iovpp = dst;
 	return 0;
 }
 
@@ -1163,16 +1197,18 @@ wasm_i486_syscall(struct i486_vm *vm)
 		struct msghdr mh;
 		struct iovec iovbuf[64];
 		struct msghdr *gm;
-		int e;
+		void *ioheap;
+		int iovlen, e;
 
 		if (w == NULL)
 			goto efault;
 		e = i486_msghdr_to_host(vm, w[1], &mh, iovbuf,
-			    (int)__arraycount(iovbuf));
+			    (int)__arraycount(iovbuf), &ioheap);
 		if (e != 0) {
 			wasm_i486_ret(vm, -e);
 			return;
 		}
+		iovlen = mh.msg_iovlen;	/* heap size; svc must not alter it */
 		args[0] = w[0];
 		args[1] = (uint32_t)(uintptr_t)&mh;
 		args[2] = w[2];
@@ -1185,6 +1221,8 @@ wasm_i486_syscall(struct i486_vm *vm)
 				gm->msg_flags = mh.msg_flags;
 			}
 		}
+		if (ioheap != NULL)
+			kmem_free(ioheap, sizeof(*iovbuf) * (size_t)iovlen);
 		wasm_i486_ret(vm, rv);
 		return;
 	}
@@ -1198,12 +1236,14 @@ wasm_i486_syscall(struct i486_vm *vm)
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
 		struct iovec iovbuf[64];
 		struct iovec *iov;
-		int e;
+		void *ioheap;
+		int iovcnt, e;
 
 		if (w == NULL)
 			goto efault;
-		e = i486_iovec_to_host(vm, w[1], (int)(int32_t)w[2], iovbuf,
-		    (int)__arraycount(iovbuf), &iov);
+		iovcnt = (int)(int32_t)w[2];
+		e = i486_iovec_to_host(vm, w[1], iovcnt, iovbuf,
+		    (int)__arraycount(iovbuf), &iov, &ioheap);
 		if (e != 0) {
 			wasm_i486_ret(vm, -e);
 			return;
@@ -1212,6 +1252,8 @@ wasm_i486_syscall(struct i486_vm *vm)
 		args[1] = (uint32_t)(uintptr_t)iov;
 		args[2] = w[2];
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (ioheap != NULL)
+			kmem_free(ioheap, sizeof(*iovbuf) * (size_t)iovcnt);
 		wasm_i486_ret(vm, rv);
 		return;
 	}
@@ -1897,8 +1939,8 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 
 		/*
 		 * Unix98 ptys for tmux (and posix_openpt/grantpt/unlockpt):
-		 * mknod /dev/ptmx (the ptm multiplexer, minor 0) and mount
-		 * ptyfs at /dev/pts.  Opening /dev/ptmx allocates a master;
+		 * mknod /dev/ptm (the ptm multiplexer, minor 0) and mount
+		 * ptyfs at /dev/pts.  Opening /dev/ptm allocates a master;
 		 * grantpt()/TIOCPTMGET then has pty_grant_slave() create the
 		 * matching /dev/pts/N slave node inside the ptyfs mount.
 		 * Without these tmux's server cannot put a pane on a pty and
@@ -1910,14 +1952,14 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 			int ptmmaj = cdevsw_lookup_major(&ptm_cdevsw);
 
 			if (ptmmaj >= 0) {
-				e2 = do_sys_mknod(l, "/dev/ptmx",
+				e2 = do_sys_mknod(l, "/dev/ptm",
 				    S_IFCHR | 0666, makedev(ptmmaj, 0),
 				    UIO_SYSSPACE);
 				if (e2 != 0)
-					printf("i486: mknod /dev/ptmx "
+					printf("i486: mknod /dev/ptm "
 					    "failed: %d\n", e2);
 			} else
-				printf("i486: no ptm major for /dev/ptmx\n");
+				printf("i486: no ptm major for /dev/ptm\n");
 			e2 = do_sys_mkdir("/dev/pts", 0755, UIO_SYSSPACE);
 			if (e2 != 0 && e2 != EEXIST)
 				printf("i486: mkdir /dev/pts failed: %d\n",
