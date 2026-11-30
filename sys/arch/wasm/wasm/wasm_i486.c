@@ -213,6 +213,12 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS_chdir]		= I486_PTR(0),
 	[SYS_mkdir]		= I486_PTR(0),
 	[SYS_rmdir]		= I486_PTR(0),
+	/* rename/link/symlink carry two path pointers; without translation
+	 * the kernel reads them as host addresses (garbage) and the source
+	 * lookup returns ENOENT -- same i486 guest!=host rule as __mount50. */
+	[SYS_rename]		= I486_PTR(0) | I486_PTR(1),
+	[SYS_link]		= I486_PTR(0) | I486_PTR(1),
+	[SYS_symlink]		= I486_PTR(0) | I486_PTR(1),
 	[SYS_access]		= I486_PTR(0),
 	[SYS_readlink]		= I486_PTR(0) | I486_PTR(1),
 	[SYS___getcwd]		= I486_PTR(0),
