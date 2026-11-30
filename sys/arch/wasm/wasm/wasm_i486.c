@@ -125,6 +125,7 @@ struct wasm_i486_task {
 
 extern int wasm_user_svc(int, int);
 extern int wasm_in_child_slice(void);
+extern int wasm_sigsuspend_block(void);
 extern int wasm_child_spawn(const char *, char *const *);
 extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
@@ -919,6 +920,14 @@ wasm_i486_syscall(struct i486_vm *vm)
 		if (vm->sig_handler[SIGCHLD] != 0 &&
 		    wasm_child_exited_count() > 0) {
 			i486_deliver_signal(vm, SIGCHLD);
+			return;
+		}
+		/* Still-live child: block until it exits rather than spin
+		 * on EINTR (the shell would busy-loop sigsuspend at 100%
+		 * CPU).  Retry sigsuspend on resume, when SIGCHLD is owed. */
+		if (wasm_sigsuspend_block()) {
+			vm->s.eip -= 2;	/* back over int $0x80 */
+			vm->stop = 1;
 			return;
 		}
 		wasm_i486_ret(vm, -EINTR);

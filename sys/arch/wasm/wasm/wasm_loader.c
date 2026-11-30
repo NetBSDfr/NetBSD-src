@@ -336,6 +336,20 @@ wasm_loader_run(void)
 #define	WASM_SYS_spawn	512	/* svc extension: { path, argv } */
 #define	WASM_SPAWN_ARGC_MAX	16
 
+/* Why a child's slice ended blocked (c_block_reason).  The host pump uses
+ * this to avoid busy-re-running a child whose block condition is not yet
+ * met: a child waiting on console input is only runnable once a line has
+ * arrived, and a child waiting in wait6 only once one of its children has
+ * exited.  Without this the pump re-ran both every cycle, so a shell
+ * waiting on a child (e.g. ksh inside ksh) spun at 100% CPU. */
+#define	WASM_CBLOCK_NONE	0	/* not blocked */
+#define	WASM_CBLOCK_YIELD	1	/* preempted (slice budget): runnable */
+#define	WASM_CBLOCK_CONSOLE	2	/* reading terminal: runnable on input */
+#define	WASM_CBLOCK_CHILD	3	/* wait6: runnable when a child exited */
+#define	WASM_CBLOCK_SOCKET	4	/* non-blocking connect: runnable (poll) */
+
+int	wasm_console_has_input(void);	/* nullcons_subr.c: line in input ring */
+
 struct wasm_spawn_args {
 	uint32_t	path;
 	uint32_t	argv;	/* NULL-terminated char *[], may be 0 */
@@ -352,6 +366,9 @@ struct wasm_child {
 	int	c_block;	/* slice ended blocked on an inter-process event
 				 * (concurrency mode): proc/fd/guest state kept
 				 * intact so the host can resume this child */
+	int	c_block_reason;	/* WASM_CBLOCK_*: what c_block is waiting on, so
+				 * the host pump does not busy-re-run a child
+				 * whose block condition is not yet satisfied */
 	int	c_exited;
 	int		c_exitcode;
 	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
@@ -841,6 +858,7 @@ wasm_child_trampoline(void *arg)
 			 * resumes the interpreter at the current EIP. */
 			c->c_rv = 0;
 			c->c_block = 1;
+			c->c_block_reason = WASM_CBLOCK_YIELD;
 		}
 		return;
 	}
@@ -881,6 +899,7 @@ wasm_run_child(int32_t idx)
 	c->c_started = 1;
 	c->c_running = 1;
 	c->c_block = 0;		/* cleared unless a svc returns WASM_BLOCK */
+	c->c_block_reason = WASM_CBLOCK_NONE;
 	wasm_current_child = idx;
 	wasm_console_reader = 0;	/* a fresh slice is not yet reading */
 	curlwp->l_proc = c->c_proc;
@@ -969,6 +988,21 @@ wasm_in_child_slice(void)
 	return wasm_current_child >= 0;
 }
 
+/* True if some child of pid has exited (so a wait6 blocked on CHILD can
+ * make progress).  Mirrors the reap scan in wasm_child_wait. */
+static int
+wasm_child_has_exited(pid_t pid)
+{
+	int i;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		struct wasm_child *c = &wasm_children[i];
+		if (c->c_proc != NULL && c->c_exited && c->c_parent == pid)
+			return 1;
+	}
+	return 0;
+}
+
 int	wasm_child_runnable(int32_t);
 int
 wasm_child_runnable(int32_t idx)
@@ -978,7 +1012,26 @@ wasm_child_runnable(int32_t idx)
 	if (idx < 0 || idx >= WASM_CHILD_MAX)
 		return 0;
 	c = &wasm_children[idx];
-	return c->c_proc != NULL && !c->c_exited && !c->c_running;
+	if (c->c_proc == NULL || c->c_exited || c->c_running)
+		return 0;
+	/*
+	 * A blocked child is only runnable once its block condition may be
+	 * satisfied.  Without this the host pump re-ran every blocked child
+	 * each cycle, so a shell waiting on a child (ksh inside ksh) or
+	 * idling at a prompt spun the pump at full CPU.  Only applies in
+	 * concurrency mode; the single-threaded base demo never blocks here.
+	 */
+	if (c->c_block && wasm_concurrency) {
+		switch (c->c_block_reason) {
+		case WASM_CBLOCK_CONSOLE:
+			return wasm_console_has_input();
+		case WASM_CBLOCK_CHILD:
+			return wasm_child_has_exited(c->c_proc->p_pid);
+		default:
+			return 1;	/* YIELD/SOCKET/NONE: run it */
+		}
+	}
+	return 1;
 }
 
 int	wasm_child_exited(int32_t);
@@ -1076,6 +1129,52 @@ wasm_child_exited_count(void)
 		n++;
 	}
 	return n;
+}
+
+/*
+ * wasm_child_live_count: number of this proc's children still running
+ * (not yet exited).  The sigsuspend service uses it to decide whether to
+ * block (a live child may still exit and raise SIGCHLD) rather than spin
+ * returning EINTR forever.
+ */
+int	wasm_child_live_count(void);
+int
+wasm_child_live_count(void)
+{
+	struct wasm_child *c;
+	int i, n = 0;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		c = &wasm_children[i];
+		if (c->c_proc == NULL || c->c_exited)
+			continue;
+		if (c->c_parent != curlwp->l_proc->p_pid)
+			continue;
+		n++;
+	}
+	return n;
+}
+
+/*
+ * wasm_sigsuspend_block: a child shell awaiting a foreground command via
+ * sigsuspend().  With no real async signals, returning EINTR immediately
+ * makes the shell busy-loop on sigsuspend forever (100% CPU: ksh/tmux
+ * waiting on a child).  In concurrency mode, if this child still has a
+ * live child, end the slice blocked on that child exiting (the host pump
+ * re-runs it -- retrying sigsuspend -- only once a child has exited, at
+ * which point the SIGCHLD handler is owed).  Returns 1 if it blocked.
+ */
+int	wasm_sigsuspend_block(void);
+int
+wasm_sigsuspend_block(void)
+{
+	if (!wasm_concurrency || wasm_current_child < 0)
+		return 0;
+	if (wasm_child_live_count() == 0)
+		return 0;
+	wasm_children[wasm_current_child].c_block = 1;
+	wasm_children[wasm_current_child].c_block_reason = WASM_CBLOCK_CHILD;
+	return 1;
 }
 
 /*
@@ -1191,6 +1290,8 @@ wasm_child_wait(idtype_t idtype, id_t id, int *status, register_t *rvp)
 			 * (retry on resume) so the host can run the waited
 			 * child; only init suspends the epoch via JSPI. */
 			wasm_children[wasm_current_child].c_block = 1;
+			wasm_children[wasm_current_child].c_block_reason =
+			    WASM_CBLOCK_CHILD;
 			return WASM_BLOCK;
 		}
 		if (wasm_jspi == 0)
@@ -1302,6 +1403,8 @@ wasm_user_svc(int nr, int argp)
 				 * than suspending the epoch -- only init
 				 * idles the whole epoch on console input. */
 				wasm_children[wasm_current_child].c_block = 1;
+				wasm_children[wasm_current_child].c_block_reason =
+				    WASM_CBLOCK_CONSOLE;
 				return WASM_BLOCK;
 			} else {
 				/* Blocked reading the console: this is the
