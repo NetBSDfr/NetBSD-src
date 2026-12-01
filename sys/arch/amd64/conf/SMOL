@@ -4,7 +4,7 @@ include "arch/x86/conf/files.tslog"
 # debug instrumentation for the vioinput click-wedge investigation
 # (no options DDB: this fork's sys/ddb lacks db_output.h;
 #  no DIAGNOSTIC: boot_duration_timer() KASSERTs curcpu_stable() here)
-options		LOCKDEBUG
+# options		LOCKDEBUG
 options		KTRACE
 
 # SVR4 IPC: Xorg probes shmget(2) at startup even with MIT-SHM disabled, and
