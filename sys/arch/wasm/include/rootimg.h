@@ -50,7 +50,7 @@
  * reads fs_size blocks.  md0 is therefore 512MB for every image.
  */
 
-#define	WASM_ROOTIMG_ADDR	0x18000000u	/* 384MB into linear memory */
+#define	WASM_ROOTIMG_ADDR	0x20000000u	/* 512MB into linear memory */
 #define	WASM_ROOTIMG_SIZE	0x20000000u	/* 512MB staging region */
 
 /*
@@ -68,8 +68,15 @@
  *                                          USRSTACK = VM_MAXUSER_ADDRESS,
  *                                          see include/vmparam.h)
  *   [WASM_ROOTIMG_ADDR, +SIZE)       host-staged root image (never uvm)
+ *
+ * The arena is sized to hold many concurrent 20 MB i486 guest regions
+ * (tmux: server + client + a shell per pane + commands).  At the old
+ * 320 MB cap the ~213 MB kmem carve-out fit only a handful, so tmux's
+ * fork returned ENOMEM; pushing the root image to 512 MB (it is 512 MB
+ * and the linear memory is 1 GB) frees the 320-512 MB band for the
+ * arena, ~298 MB kmem -- roughly 14 guest regions.
  */
-#define	WASM_KERNEL_ARENA_END	0x14000000u	/* 320MB */
-#define	WASM_USER_STACK_MAX	0x17800000u	/* 376MB: USRSTACK top */
+#define	WASM_KERNEL_ARENA_END	0x1c000000u	/* 448MB */
+#define	WASM_USER_STACK_MAX	0x1f800000u	/* 504MB: USRSTACK top */
 
 #endif /* _WASM_ROOTIMG_H_ */

@@ -92,10 +92,13 @@ extern const char __heap_base[];	/* first address after the image */
  * the managed free pool; the pages between it and the arena proper
  * hold the boot-time page array (pmap_virtual_space()).  The reserve
  * doubles as the only kernel_map hole left for uvm_km_suballoc()
- * (pager_map is 16 MB, exec_map ~4 MB), so it must cover the boot
- * arrays (~4 MB measured) plus those maps with slack: 32 MB.
+ * (pager_map is 16 MB, exec_map ~4 MB) and for the per-LWP u-area
+ * (kernel stack) allocations, so it must cover the boot arrays plus
+ * those maps plus the u-areas with slack.  The boot page array grows
+ * with the arena (one vm_page per managed page), so a larger arena
+ * eats into this reserve: 64 MB for the 448 MB arena.
  */
-#define	WASM_BOOTALLOC_RESERVE	(32 * 1024 * 1024)
+#define	WASM_BOOTALLOC_RESERVE	(64 * 1024 * 1024)
 extern vaddr_t wasm_pool_end;
 #endif
 

@@ -131,13 +131,15 @@ pmap_bootstrap(vaddr_t first_avail)
 	 * VA == PA the arena is physical memory, so the default
 	 * fraction of physmem must not be allowed to push its fixed
 	 * reservation past the end of the linear memory.
-	 * kmeminit_nkmempages() leaves a preset value alone.  Two
-	 * thirds covers the boot-time pool and malloc footprint plus
-	 * several concurrent 28 MB i486 guest regions (a shell plus a
-	 * pipeline); the remainder leaves the page allocator room for
-	 * object pages (vnode pager, tmpfs, guest COW).
+	 * kmeminit_nkmempages() leaves a preset value alone.  Three
+	 * quarters covers the boot-time pool and malloc footprint plus
+	 * many concurrent 20 MB i486 guest regions (tmux server + client
+	 * + a shell per pane + commands); the remainder leaves the page
+	 * allocator room for object pages (vnode pager, tmpfs, guest
+	 * COW).  Each guest region is a fixed 20 MB kmem reservation, so
+	 * this fraction directly sets how many processes run at once.
 	 */
-	nkmempages = atop(avail_end - avail_start) * 2 / 3;
+	nkmempages = atop(avail_end - avail_start) * 3 / 4;
 	kmemsize = ptoa(nkmempages);
 
 	/*
