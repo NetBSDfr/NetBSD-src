@@ -2008,9 +2008,12 @@ wasm_user_svc(int nr, int argp)
 
 	/* A child that moved data may have made a poll-blocked peer readable:
 	 * bump the activity counter so wasm_child_runnable re-runs it.  Not
-	 * bumped on poll itself, so a blocked child does not wake itself. */
+	 * bumped on poll itself, so a blocked child does not wake itself.
+	 * writev matters as much as write: the tmux server feeds the pane pty
+	 * with writev(), so without it the pane shell blocked reading its
+	 * slave is never woken by the keystrokes the server delivers. */
 	switch (nr) {
-	case SYS_write: case SYS_sendto: case SYS_sendmsg:
+	case SYS_write: case SYS_writev: case SYS_sendto: case SYS_sendmsg:
 	case SYS_connect: case SYS_accept: case SYS_close: case SYS_exit:
 		wasm_activity++;
 		break;
