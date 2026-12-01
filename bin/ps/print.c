@@ -240,6 +240,21 @@ doubleprintorsetwidth(VAR *v, double val, int prec, enum mode mode)
 {
 	int fmtlen;
 
+	/*
+	 * %cpu and %mem are percentages derived from kernel scheduler
+	 * state (p_pctcpu, l_swtime, ccpu, physmem).  On the wasm epoch
+	 * model that state is not decayed the way a preemptive kernel
+	 * maintains it, so the pcpu formula's 1/(1-exp(...)) term or a
+	 * zero/garbage mempages divisor can yield a non-finite or ~1e300
+	 * value.  printf("%f") then hands it to gdtoa, whose
+	 * pow5mult/mult_D2A bignum loop runs for effectively forever
+	 * (unbounded malloc), wedging ps -- and, because a spinning child
+	 * never yields the epoch, the whole terminal session.  Clamp such
+	 * values to 0.0 before formatting.
+	 */
+	if (!isfinite(val) || val > 1e6 || val < -1e6)
+		val = 0.0;
+
 	if (mode == WIDTHMODE) {
 		if (val < 0.0 && val < v->longestnd) {
 			fmtlen = (int)log10(-val) + prec + 2;
