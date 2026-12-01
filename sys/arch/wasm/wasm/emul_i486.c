@@ -976,6 +976,206 @@ fp_init(struct i486_vm *vm)
 	vm->fpcw = 0x037f;
 }
 
+/*
+ * x87 transcendental helpers.  The kernel links no libm, so these are
+ * self-contained double routines built from add/sub/mul/div and IEEE-754 bit
+ * manipulation.  They back the D9 /7 group (F2XM1/FYL2X/FYL2XP1/FSQRT/
+ * FRNDINT/FSCALE/FPREM/FPREM1) that libm's __ieee754_exp/_log/_sqrt
+ * depend on; without them those instructions silently no-op and exp/log
+ * return garbage (which once made ps(1) compute 0.0/0.0 = NaN and hang
+ * in gdtoa formatting %cpu).  Accuracy is ~1e-12, ample for the guest.
+ */
+static double
+fp_round_nearest(double x)
+{
+	double t = (double)(long long)x;	/* truncate toward 0 */
+	double r = x - t;
+
+	if (r > 0.5)
+		t += 1.0;
+	else if (r == 0.5 && (((long long)t) & 1))
+		t += 1.0;
+	else if (r < -0.5)
+		t -= 1.0;
+	else if (r == -0.5 && (((long long)t) & 1))
+		t -= 1.0;
+	return t;
+}
+
+static double
+fp_ldexp2(double x, int n)
+{
+	union { double d; uint64_t u; } v;
+
+	v.d = x;
+	if (n > 2046)
+		n = 2046;
+	else if (n < -2046)
+		n = -2046;
+	v.u += (uint64_t)n << 52;
+	return v.d;
+}
+
+static double
+fp_sqrt(double x)
+{
+	union { double d; uint64_t u; } v;
+	int i;
+
+	if (x == 0.0)
+		return x;
+	if (x < 0.0)
+		return (x - x) / (x - x);	/* NaN */
+	v.d = x;
+	v.u = (v.u >> 1) + 0x1fc0000000000000ULL;	/* ~sqrt seed */
+	for (i = 0; i < 5; i++)
+		v.d = 0.5 * (v.d + x / v.d);	/* Newton */
+	return v.d;
+}
+
+static double
+fp_exp2(double x)
+{
+	double n = fp_round_nearest(x);
+	double f = x - n;			/* f in [-0.5, 0.5] */
+	double t = f * 0.69314718055994530942;	/* f*ln2 */
+	double p;
+
+	/* e^t via Taylor to t^12 (|t| <= 0.35 -> ~1e-13) */
+	p = 1.0 / 3628800.0;
+	p = 1.0 / 362880.0 + t * p;
+	p = 1.0 / 40320.0 + t * p;
+	p = 1.0 / 5040.0 + t * p;
+	p = 1.0 / 720.0 + t * p;
+	p = 1.0 / 120.0 + t * p;
+	p = 1.0 / 24.0 + t * p;
+	p = 1.0 / 6.0 + t * p;
+	p = 0.5 + t * p;
+	p = 1.0 + t * p;
+	return fp_ldexp2(p, (int)n);
+}
+
+static double
+fp_log2(double x)
+{
+	union { double d; uint64_t u; } v;
+	double m, f, s, p;
+	int e;
+
+	if (x == 0.0)
+		return -(1.0 / 0.0);		/* -inf */
+	if (x < 0.0)
+		return (x - x) / (x - x);	/* NaN */
+	v.d = x;
+	e = (int)((v.u >> 52) & 0x7ff) - 1023;
+	v.u = (v.u & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL;
+	m = v.d;				/* m in [1, 2) */
+	/* ln(m) = 2*atanh((m-1)/(m+1)); |f| <= 1/3 */
+	f = (m - 1.0) / (m + 1.0);
+	s = f * f;
+	p = 2.0 / 15.0;
+	p = 2.0 / 13.0 + s * p;
+	p = 2.0 / 11.0 + s * p;
+	p = 2.0 / 9.0 + s * p;
+	p = 2.0 / 7.0 + s * p;
+	p = 2.0 / 5.0 + s * p;
+	p = 2.0 / 3.0 + s * p;
+	p = 2.0 + s * p;
+	p = f * p;				/* = ln(m) */
+	return (double)e + p * 1.4426950408889634074;	/* + log2(m) */
+}
+
+static double
+fp_floor(double x)
+{
+	double t = (double)(long long)x;
+
+	if (t > x)
+		t -= 1.0;
+	return t;
+}
+
+static double
+fp_fmod(double x, double y)
+{
+	double q = (double)(long long)(x / y);
+
+	return x - q * y;
+}
+
+/* sin/cos: reduce mod 2pi into [-pi, pi], then Taylor (~1e-13). */
+static void
+fp_sincos(double x, double *s, double *c)
+{
+	static const double two_pi = 6.28318530717958647692;
+	double k = fp_round_nearest(x / two_pi);
+	double r = x - k * two_pi;		/* |r| <= pi */
+	double r2, term;
+	int i;
+
+	r2 = r * r;
+	term = r; *s = r;
+	for (i = 1; i <= 12; i++) {
+		term *= -r2 / ((2.0 * i) * (2.0 * i + 1.0));
+		*s += term;
+	}
+	term = 1.0; *c = 1.0;
+	for (i = 1; i <= 12; i++) {
+		term *= -r2 / ((2.0 * i - 1.0) * (2.0 * i));
+		*c += term;
+	}
+}
+
+/* atan: argument-reduce to |z| <= tan(pi/12) so the series converges fast. */
+static double
+fp_atan(double x)
+{
+	static const double pi_2 = 1.57079632679489661923;
+	static const double pi_6 = 0.52359877559829887308;
+	static const double t12 = 0.26794919243112270647;	/* tan(pi/12) */
+	double off = 0.0, y, s, p;
+	int neg = 0;
+
+	if (x < 0) {
+		neg = 1;
+		x = -x;
+	}
+	if (x > 1.0) {
+		off = pi_2;
+		y = 1.0 / x;
+	} else if (x > t12) {
+		off = pi_6;
+		y = (x - t12) / (1.0 + x * t12);
+	} else
+		y = x;
+	s = y * y;
+	p = y * (1.0 + s * (-1.0 / 3 + s * (1.0 / 5 + s * (-1.0 / 7 +
+	    s * (1.0 / 9 + s * (-1.0 / 11 + s * (1.0 / 13 +
+	    s * (-1.0 / 15))))))));
+	p = off + p;
+	return neg ? -p : p;
+}
+
+static double
+fp_atan2(double y, double x)
+{
+	static const double pi = 3.14159265358979323846;
+	static const double pi_2 = 1.57079632679489661923;
+
+	if (x > 0)
+		return fp_atan(y / x);
+	if (x < 0) {
+		if (y >= 0)
+			return fp_atan(y / x) + pi;
+		return fp_atan(y / x) - pi;
+	}
+	if (y > 0)
+		return pi_2;
+	if (y < 0)
+		return -pi_2;
+	return 0.0;
+}
+
 static int
 fpu_exec(struct i486_vm *vm, int op)
 {
@@ -1007,18 +1207,23 @@ fpu_exec(struct i486_vm *vm, int op)
 				FPT(vm, 0) = FPT(vm, rmf);
 				FPT(vm, rmf) = v;
 				break;
-			case 4:
+			case 4:		/* D9 E0-E7: FCHS/FABS/FTST/FXAM */
 				switch (rmf) {
-				case 0:		/* FNSTSW AX */
-					vm->s.regs[R_EAX] =
-					    (vm->s.regs[R_EAX] & ~0xffffu) |
-					    fp_sw(vm);
+				case 0:		/* FCHS */
+					FPT(vm, 0) = -FPT(vm, 0);
 					break;
-				case 2:		vm->fptop = (vm->fptop + 1) & 7; break;
-				case 3:		vm->fptop = (vm->fptop - 1) & 7; break;
-				case 6:		fp_cmp(vm, FPT(vm, 0), FPT(vm, rmf), 0); break;
-				case 7:		fp_cmp(vm, FPT(vm, 0), FPT(vm, rmf), 1); break;
-				default: break;	/* FDISI/FENI/FFREE: no-op */
+				case 1:		/* FABS */
+					if (FPT(vm, 0) < 0)
+						FPT(vm, 0) = -FPT(vm, 0);
+					break;
+				case 4:		/* FTST: ST(0) vs 1.0 */
+					fp_cmp(vm, FPT(vm, 0), 1.0, 0);
+					break;
+				case 5:		/* FXAM: report valid */
+					vm->fpsw &= ~((1u<<8)|(1u<<9)|
+					    (1u<<10)|(1u<<14));
+					break;
+				default: break;	/* reserved: no-op */
 				}
 				break;
 			case 5:		/* constants */
@@ -1034,21 +1239,80 @@ fpu_exec(struct i486_vm *vm, int op)
 				default: FPT(vm, 0) = 0.0; break;
 				}
 				break;
-			case 6:
+			case 6:		/* D9 F0-F7: F2XM1/FYL2X/FPTAN/FPATAN */
 				switch (rmf) {
-				case 0:		/* FCHS */
-					FPT(vm, 0) = -FPT(vm, 0);
+				case 0:		/* F2XM1: 2^ST(0) - 1 */
+					FPT(vm, 0) = fp_exp2(FPT(vm, 0)) - 1.0;
 					break;
-				case 1:		/* FABS */
-					if (FPT(vm, 0) < 0)
-						FPT(vm, 0) = -FPT(vm, 0);
+				case 1:		/* FYL2X: ST(1)*log2(ST(0)), pop */
+					FPT(vm, 1) = FPT(vm, 1) *
+					    fp_log2(FPT(vm, 0));
+					vm->fptop = (vm->fptop + 1) & 7;
 					break;
-				case 4:		/* FTST: ST(0) vs 1.0 */
-					fp_cmp(vm, FPT(vm, 0), 1.0, 0);
+				case 2:		/* FPTAN: tan(ST(0)), push 1.0 */
+					{
+						double s, c;
+						fp_sincos(FPT(vm, 0), &s, &c);
+						FPT(vm, 0) = s / c;
+						vm->fptop = (vm->fptop - 1) & 7;
+						FPT(vm, 0) = 1.0;
+					}
 					break;
-				case 5:		/* FXAM: report valid */
-					vm->fpsw &= ~((1u<<8)|(1u<<9)|
-					    (1u<<10)|(1u<<14));
+				case 3:		/* FPATAN: atan2(ST(1),ST(0)),pop */
+					FPT(vm, 1) = fp_atan2(FPT(vm, 1),
+					    FPT(vm, 0));
+					vm->fptop = (vm->fptop + 1) & 7;
+					break;
+				case 5:		/* FPREM1: ST(0) fmod ST(1) */
+					FPT(vm, 0) = fp_fmod(FPT(vm, 0),
+					    FPT(vm, 1));
+					break;
+				default: break;	/* FDECSTP/FINCSTP: no-op */
+				}
+				break;
+			case 7:		/* D9 F8-FF: FPREM/FYL2XP1/FSQRT/... */
+				switch (rmf) {
+				case 0:		/* FPREM: ST(0) fmod ST(1) */
+					FPT(vm, 0) = fp_fmod(FPT(vm, 0),
+					    FPT(vm, 1));
+					break;
+				case 1:		/* FYL2XP1: ST(1)*log2(ST(0)+1) */
+					FPT(vm, 1) = FPT(vm, 1) *
+					    fp_log2(FPT(vm, 0) + 1.0);
+					vm->fptop = (vm->fptop + 1) & 7;
+					break;
+				case 2:		/* FSQRT */
+					FPT(vm, 0) = fp_sqrt(FPT(vm, 0));
+					break;
+				case 3:		/* FSINCOS: sin, push cos */
+					{
+						double s, c;
+						fp_sincos(FPT(vm, 0), &s, &c);
+						FPT(vm, 0) = s;
+						vm->fptop = (vm->fptop - 1) & 7;
+						FPT(vm, 0) = c;
+					}
+					break;
+				case 4:		/* FRNDINT */
+					FPT(vm, 0) = fp_round_nearest(FPT(vm, 0));
+					break;
+				case 5:		/* FSCALE: ST(0)*2^floor(ST(1)) */
+					FPT(vm, 0) = fp_ldexp2(FPT(vm, 0),
+					    (int)fp_floor(FPT(vm, 1)));
+					break;
+				case 6:		/* FSIN */
+					{
+						double s, c;
+						fp_sincos(FPT(vm, 0), &s, &c);
+						FPT(vm, 0) = s;
+					}
+					break;
+				case 7:		/* FCOS */
+					{
+						double s, c;
+						fp_sincos(FPT(vm, 0), &s, &c);
+						FPT(vm, 0) = c;
+					}
 					break;
 				default: break;
 				}

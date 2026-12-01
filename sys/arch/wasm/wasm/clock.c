@@ -36,6 +36,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/systm.h>
 #include <sys/device.h>
 #include <sys/timetc.h>
+#include <sys/sched.h>
 
 void	wasm_clock_tick(void);
 
@@ -102,11 +103,13 @@ void
 wasm_clock_tick(void)
 {
 	static uint64_t last;	/* host now() accounted for so far */
+	static uint64_t pstats_at;	/* vcnt at last sched_pstats() */
 	uint64_t now = wasm_host_now();
 	uint64_t gap;
 
 	if (last == 0) {
 		last = now;
+		pstats_at = now;
 		return;
 	}
 	gap = now - last;
@@ -116,6 +119,21 @@ wasm_clock_tick(void)
 		gap -= step;
 		last += step;
 		tc_ticktock();
+	}
+
+	/*
+	 * Drive the scheduler statistics once per virtual second.  There is
+	 * no hardclock here, so the pstats kernel thread's kpause(hz) never
+	 * wakes and sched_pstats() would otherwise never run: l_swtime would
+	 * stay 0 forever, and ps(1)'s %cpu formula divides by
+	 * (1 - exp(swtime*log_ccpu)) == 0, yielding inf/nan that wedges gdtoa.
+	 * Calling it from syscall entry (process context) is safe: it takes
+	 * proc_lock internally.  At most one call per entry keeps bursts
+	 * bounded after a long host-clock gap.
+	 */
+	if (wasm_vcnt - pstats_at >= 1000000) {
+		pstats_at = wasm_vcnt;
+		sched_pstats();
 	}
 }
 
