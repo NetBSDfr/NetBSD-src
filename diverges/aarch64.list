@@ -1,1 +1,8 @@
 usr.sbin/puffs/mount_9p usr/sbin/mount_9p
+# patched wsfb_drv.so (WSDISPLAYIO_DAMAGE, fork ioctl 'W' 110) for viogpu X
+# NOTE: build needs XORG_VERSION_CURRENT matching the daily xserver set
+# (currently 21.1.25): nbmake-evbarm 'XORG_VERSION_CURRENT="((10000000) +
+# ((21) * 100000) + ((1) * 1000) + 25)"' — spaces break mkargs word-splitting,
+# so build this dir by hand and package with BUILD=no.
+external/mit/xorg/server/drivers/xf86-video-wsfb usr/X11R7/lib/modules/drivers/wsfb_drv.so
+
