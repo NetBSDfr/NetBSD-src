@@ -355,6 +355,7 @@ wasm_loader_run(void)
 #define	WASM_CBLOCK_CONSOLE	2	/* reading terminal: runnable on input */
 #define	WASM_CBLOCK_CHILD	3	/* wait6: runnable when a child exited */
 #define	WASM_CBLOCK_SOCKET	4	/* non-blocking connect: runnable (poll) */
+#define	WASM_CBLOCK_POLL	5	/* poll()/pty-read: no events yet */
 
 int	wasm_console_has_input(void);	/* nullcons_subr.c: line in input ring */
 
@@ -377,6 +378,9 @@ struct wasm_child {
 	int	c_block_reason;	/* WASM_CBLOCK_*: what c_block is waiting on, so
 				 * the host pump does not busy-re-run a child
 				 * whose block condition is not yet satisfied */
+	uint64_t c_block_activity;	/* wasm_activity at poll-block time: the
+				 * child is runnable again once it changes (a peer
+				 * produced data) or input/child-exit wakes it */
 	int	c_exited;
 	int		c_exitcode;
 	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
@@ -390,6 +394,9 @@ struct wasm_child {
 
 static struct wasm_child wasm_children[WASM_CHILD_MAX];
 static int wasm_current_child = -1;	/* running child index, -1 = init */
+static uint64_t wasm_activity;	/* bumped when a child may have produced
+					 * inter-process data (write/connect/...):
+					 * wakes poll-blocked peers to re-probe */
 static int wasm_console_reader;		/* current child is blocked reading
 					 * the console (the prompt reader):
 					 * Ctrl-C must not terminate it -- the
@@ -1056,6 +1063,13 @@ wasm_child_runnable(int32_t idx)
 			return wasm_console_has_input();
 		case WASM_CBLOCK_CHILD:
 			return wasm_child_has_exited(c->c_proc->p_pid);
+		case WASM_CBLOCK_POLL:
+			/* A poll()/pty-read waiter: wake on console input or
+			 * when any child has produced activity (a peer wrote to
+			 * the fd it waits on).  Not on child_exited -- an
+			 * unreaped child would keep it runnable and spin. */
+			return wasm_console_has_input() ||
+			    wasm_activity != c->c_block_activity;
 		default:
 			return 1;	/* YIELD/SOCKET/NONE: run it */
 		}
@@ -1401,8 +1415,14 @@ wasm_user_svc(int nr, int argp)
 
 			fp = fd_getfile(SCARG(ra, fd));
 			if (fp != NULL) {
+				struct vnode *vp = fp->f_vnode;
+
 				ispipe = fp->f_type == DTYPE_PIPE ||
-				    fp->f_type == DTYPE_SOCKET;
+				    fp->f_type == DTYPE_SOCKET ||
+				    (fp->f_type == DTYPE_VNODE &&
+				     vp != NULL && vp->v_mount != NULL &&
+				     strcmp(vp->v_mount->mnt_stat.f_fstypename,
+					 "ptyfs") == 0);
 				if (ispipe) {
 					wasnb = (fp->f_flag & FNONBLOCK) != 0;
 					fp->f_flag |= FNONBLOCK;
@@ -1422,6 +1442,10 @@ wasm_user_svc(int nr, int argp)
 			if (ispipe) {
 				if (wasm_concurrency && wasm_current_child >= 0) {
 					wasm_children[wasm_current_child].c_block = 1;
+					wasm_children[wasm_current_child].c_block_reason =
+					    WASM_CBLOCK_POLL;
+					wasm_children[wasm_current_child].c_block_activity =
+					    wasm_activity;
 					return WASM_BLOCK;
 				}
 				wasm_host_wait(WASM_WAIT_CHILD);
@@ -1950,6 +1974,10 @@ wasm_user_svc(int nr, int argp)
 			}
 			if (wasm_concurrency && wasm_current_child >= 0) {
 				wasm_children[wasm_current_child].c_block = 1;
+				wasm_children[wasm_current_child].c_block_reason =
+				    WASM_CBLOCK_POLL;
+				wasm_children[wasm_current_child].c_block_activity =
+				    wasm_activity;
 				return WASM_BLOCK;
 			}
 			wasm_host_wait(WASM_WAIT_CHILD);
@@ -1977,6 +2005,16 @@ wasm_user_svc(int nr, int argp)
 		printf("[sock] pid %d svc %d -> %d\n",
 		    (int)curlwp->l_proc->p_pid, nr,
 		    error != 0 ? -error : (int)rv);
+
+	/* A child that moved data may have made a poll-blocked peer readable:
+	 * bump the activity counter so wasm_child_runnable re-runs it.  Not
+	 * bumped on poll itself, so a blocked child does not wake itself. */
+	switch (nr) {
+	case SYS_write: case SYS_sendto: case SYS_sendmsg:
+	case SYS_connect: case SYS_accept: case SYS_close: case SYS_exit:
+		wasm_activity++;
+		break;
+	}
 
 	return error != 0 ? -error : (int)rv;
 }

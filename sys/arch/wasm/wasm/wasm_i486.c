@@ -962,6 +962,23 @@ wasm_i486_syscall(struct i486_vm *vm)
 		if (i486_fd_is_ptyfs(w[0])) {
 			if (w[2] != 0 && p == NULL)
 				goto efault;
+			/*
+			 * TIOCSETAW / TIOCSETAF (tcsetattr TCSADRAIN/TCSAFLUSH)
+			 * make the tty layer drain the output queue via
+			 * ttwait()/cv_wait before applying the new termios.
+			 * The epoch model has no runnable LWP to drain the pty
+			 * and no clock interrupt to expire ttwait's timeout, so
+			 * that cv_wait spins the slice forever -- tmux's
+			 * tcsetattr pegged the CPU at 100%.  The drain/flush is
+			 * a courtesy (output still reaches the host pty
+			 * asynchronously); downgrade to plain TIOCSETA, which
+			 * applies the termios without waiting.  Only affects
+			 * ptyfs fds (tmux/pty users); the nullcons console path
+			 * below is unchanged.
+			 */
+			if (w[1] == 0x802c7415u /* TIOCSETAW */ ||
+			    w[1] == 0x802c7416u /* TIOCSETAF */)
+				w[1] = 0x802c7413u; /* TIOCSETA */
 			args[0] = w[0];
 			args[1] = w[1];
 			args[2] = (uint32_t)(uintptr_t)p;
