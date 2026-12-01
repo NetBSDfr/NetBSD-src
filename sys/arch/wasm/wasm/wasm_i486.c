@@ -978,7 +978,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 			 */
 			if (w[1] == 0x802c7415u /* TIOCSETAW */ ||
 			    w[1] == 0x802c7416u /* TIOCSETAF */)
-				w[1] = 0x802c7413u; /* TIOCSETA */
+				w[1] = 0x802c7414u; /* TIOCSETA (_IOW('t',20)) */
 			args[0] = w[0];
 			args[1] = w[1];
 			args[2] = (uint32_t)(uintptr_t)p;
@@ -994,7 +994,22 @@ wasm_i486_syscall(struct i486_vm *vm)
 			}
 			nullcn_get_termios(p);
 			break;
-		case 0x802c7413u:		/* TIOCSETA */
+		case 0x802c7414u:		/* TIOCSETA (_IOW('t',20)) */
+		case 0x802c7415u:		/* TIOCSETAW (TCSADRAIN) */
+		case 0x802c7416u:		/* TIOCSETAF (TCSAFLUSH) */
+			/*
+			 * Apply the guest termios to the nullcons console.
+			 * TIOCSETA is _IOW('t', 20) = 0x802c7414; the old case
+			 * used 0x802c7413 (fn 19, not a real ioctl -- TIOCGETA
+			 * is fn 19 read/write = 0x402c7413), so it never matched
+			 * and tcsetattr() silently no-op'd: tmux asked for raw
+			 * mode, got success, but the console stayed canonical+
+			 * echo, so terminal query responses (DA1/DA2/OSC colour)
+			 * echoed to the screen and corrupted the input line.
+			 * nullcons output is synchronous to the host, so there
+			 * is no output queue to drain or flush: TCSADRAIN/
+			 * TCSAFLUSH (TIOCSETAW/AF) just apply the termios too.
+			 */
 			if (p == NULL) {
 				wasm_i486_ret(vm, EINVAL);
 				return;
