@@ -150,11 +150,12 @@ extern int wasm_child_exited_count(void);
 extern void nullcn_get_termios(void *);
 extern void nullcn_set_termios(const void *);
 
-void	*wasm_i486_load(const void *, size_t, char *const *, char *const *);
+void	*wasm_i486_load(const void *, size_t, char *const *, char *const *,
+	    const char *);
 int	wasm_i486_exec(void *);
 void	wasm_i486_free(void *);
 int	wasm_i486_reload(struct wasm_i486_task *, const void *, size_t,
-	    char *const *, char *const *);
+	    char *const *, char *const *, const char *);
 void	wasm_i486_snapshot(struct i486_vm *, struct i486_vm *);
 void	*wasm_i486_task_alloc(void);
 
@@ -490,7 +491,7 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 	error = wasm_read_file(path, &buf, &size);
 	if (error != 0)
 		return -error;
-	error = wasm_i486_reload(t, buf, size, kargv, kenvp);
+	error = wasm_i486_reload(t, buf, size, kargv, kenvp, path);
 	if (error == 0)
 		i486_set_pcomm(path);
 	kmem_free(buf, size);
@@ -1434,13 +1435,14 @@ efault:
  */
 static int
 i486_build_stack(struct wasm_i486_task *t, char *const *argv,
-    char *const *envp, uint32_t phdr_va, uint32_t entry, uint16_t phnum,
-    uint32_t ld_base, uint32_t run_entry)
+    char *const *envp, const char *path, uint32_t phdr_va, uint32_t entry,
+    uint16_t phnum, uint32_t ld_base, uint32_t run_entry)
 {
 	struct i486_mem *m = &t->vm.m;
 	uint32_t strp[I486_ARGC_MAX], estrp[I486_ENVC_MAX];
 	uint32_t q[64];
 	uint32_t *qp;
+	uint32_t execname_va;
 	char *p;
 	int argc, ne, n, i;
 
@@ -1473,6 +1475,24 @@ i486_build_stack(struct wasm_i486_task *t, char *const *argv,
 		estrp[i] = m->vbase + (uint32_t)(p - (char *)m->hbase);
 	}
 
+	/*
+	 * AT_SUN_EXECNAME: the resolved absolute path of the executable,
+	 * exactly as exec_elf.c passes it.  Without it ld.elf_so falls
+	 * back to argv[0] for the main program's object path, so dladdr
+	 * returns a slash-less name and OpenSSL's DSO name converter
+	 * turns it into "lib<argv0>.so" (dlopen of a nonexistent file).
+	 */
+	execname_va = 0;
+	if (path != NULL && path[0] == '/' && path[1] != '\0') {
+		size_t l = strlen(path) + 1;
+
+		if (p - l < (char *)m->hbase)
+			return ENOMEM;
+		p -= l;
+		memcpy(p, path, l);
+		execname_va = m->vbase + (uint32_t)(p - (char *)m->hbase);
+	}
+
 	n = 0;
 	q[n++] = argc;
 	for (i = 0; i < argc; i++)
@@ -1489,6 +1509,10 @@ i486_build_stack(struct wasm_i486_task *t, char *const *argv,
 	q[n++] = 6;			q[n++] = 4096;	/* AT_PAGESZ */
 	q[n++] = 13;			q[n++] = m->vbase + m->size;
 							/* AT_STACKBASE */
+	if (execname_va != 0) {
+		q[n++] = 2014;			q[n++] = execname_va;
+							/* AT_SUN_EXECNAME */
+	}
 	q[n++] = 0;			q[n++] = 0;	/* AT_NULL */
 
 	qp = (uint32_t *)(((uintptr_t)p - n * 4) & ~(uintptr_t)15);
@@ -1598,7 +1622,7 @@ i486_load_interp(struct wasm_i486_task *t, const char *path,
  */
 static int
 i486_setup(struct wasm_i486_task *t, const void *image, size_t size,
-    char *const *argv, char *const *envp)
+    char *const *argv, char *const *envp, const char *path)
 {
 	const Elf32_Ehdr *eh = image;
 	const Elf32_Phdr *ph;
@@ -1676,7 +1700,7 @@ i486_setup(struct wasm_i486_task *t, const void *image, size_t size,
 		break;
 	}
 
-	if (i486_build_stack(t, argv, envp, phdr_va, entry, eh->e_phnum,
+	if (i486_build_stack(t, argv, envp, path, phdr_va, entry, eh->e_phnum,
 	    ld_base, run_entry) != 0)
 		return ENOMEM;
 	if (i486_h(&t->vm.m, run_entry) == NULL)
@@ -1720,7 +1744,7 @@ i486_check_elf(const void *image, size_t size)
  */
 void *
 wasm_i486_load(const void *image, size_t size, char *const *argv,
-    char *const *envp)
+    char *const *envp, const char *path)
 {
 	struct wasm_i486_task *t;
 	uint8_t *region;
@@ -1740,7 +1764,7 @@ wasm_i486_load(const void *image, size_t size, char *const *argv,
 	t->vm.syscall = wasm_i486_syscall;
 	t->vm.fpcw = 0x037f;		/* x87 control word (zalloc zeroes the rest) */
 
-	if (i486_setup(t, image, size, argv, envp) != 0) {
+	if (i486_setup(t, image, size, argv, envp, path) != 0) {
 		kmem_free(region, I486_REGION_SIZE);
 		kmem_free(t, sizeof(*t));
 		return NULL;
@@ -1753,7 +1777,7 @@ wasm_i486_load(const void *image, size_t size, char *const *argv,
  */
 int
 wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
-    char *const *argv, char *const *envp)
+    char *const *argv, char *const *envp, const char *path)
 {
 	int error;
 
@@ -1778,7 +1802,7 @@ wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
 	 * synchronous delivery from the old image */
 	memset(t->vm.sig_handler, 0, sizeof(t->vm.sig_handler));
 	t->vm.sig_return_eip = 0;
-	error = i486_setup(t, image, size, argv, envp);
+	error = i486_setup(t, image, size, argv, envp, path);
 	if (error != 0)
 		return -error;
 	return 0;
@@ -1977,7 +2001,7 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 	argv0[1] = NULL;
 	envp0[0] = NULL;
 
-	task = wasm_i486_load(image, size, argv0, envp0);
+	task = wasm_i486_load(image, size, argv0, envp0, epp->ep_kname);
 	kmem_free(image, size);
 	if (task == NULL)
 		return ENOEXEC;

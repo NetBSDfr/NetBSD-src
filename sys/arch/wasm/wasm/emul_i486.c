@@ -2434,8 +2434,10 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 			}
 			case 0xb9:			/* ud1 */
 				return I486_FAULT;
-			case 0xc0: {			/* xadd */
+			case 0xc0: case 0xc1: {		/* xadd */
 				uint32_t r;
+				if (op2 == 0xc0)
+					sz = 1;		/* xadd r/m8, r8 */
 				if (decode_modrm(vm, &rm))
 					return I486_FAULT;
 				if (rm_read(vm, &rm, sz, &v))
@@ -2446,19 +2448,6 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 					return I486_FAULT;
 				set_add_flags(vm, v, r, v + r, sz);
 				reg_w(vm, rm.reg, sz, v);
-				break;
-			}
-			case 0xc1: {			/* xadd r/m8, r8 */
-				uint32_t r;
-				if (decode_modrm(vm, &rm))
-					return I486_FAULT;
-				if (rm_read(vm, &rm, 1, &v))
-					return I486_FAULT;
-				r = reg_r(vm, rm.reg, 1);
-				if (rm_write(vm, &rm, 1, (v + r) & 0xff))
-					return I486_FAULT;
-				set_add_flags(vm, v, r, v + r, 1);
-				reg_w(vm, rm.reg, 1, v);
 				break;
 			}
 			case 0xc7:			/* 0f c7: /1 = cmpxchg8b */

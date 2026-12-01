@@ -73,6 +73,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/kmem.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
+#include <sys/socketvar.h>
 #include <sys/resourcevar.h>
 #include <sys/signalvar.h>
 #include <sys/syncobj.h>
@@ -198,9 +199,20 @@ static void
 wasm_net_drain(void)
 {
 
-	/* Host-delivered inbound packets first, then run the input queue. */
+	/*
+	 * ip_input() and the TCP drop-and-reacquire pairs run with
+	 * NET_MPSAFE off and assume softnet_lock is held (the contract
+	 * documented above).  wasm_user_svc() calls sys_* directly and
+	 * does not hold it, so a tcp path that does mutex_exit() then
+	 * mutex_enter(softnet_lock) would acquire an unheld lock and
+	 * leak it to the next tenant of the lwp (seen as a spurious
+	 * "locking against myself" panic in a later socket()).  Take
+	 * softnet_lock around the drain to honour the contract.
+	 */
+	mutex_enter(softnet_lock);
 	wio_rx_drain();
 	ip_input_drain();
+	mutex_exit(softnet_lock);
 }
 
 /* wasm_callin.s: call_indirect into the user module's _start */
@@ -410,7 +422,8 @@ extern void wasm_engine_depth_resume(int);
 int	sys_getpid_with_ppid(struct lwp *, const void *, register_t *);
 int	sys_getuid(struct lwp *, const void *, register_t *);
 int	sys_getgid(struct lwp *, const void *, register_t *);
-void	*wasm_i486_load(const void *, size_t, char *const *, char *const *);
+void	*wasm_i486_load(const void *, size_t, char *const *, char *const *,
+	    const char *);
 int	wasm_i486_exec(void *);
 void	wasm_i486_free(void *);
 void	wasm_i486_snapshot(struct i486_vm *, struct i486_vm *);
@@ -638,7 +651,8 @@ wasm_child_spawn(const char *path, char *const *uargv)
 	if (size >= 20 && memcmp(buf, "\177ELF", 4) == 0 && buf[4] == 1 &&
 	    (buf[18] | (buf[19] << 8)) == 3) {
 		printf("wasm: spawn i486 load begin\n");
-		c->c_i486 = wasm_i486_load(buf, size, c->c_argv, wasm_envp);
+		c->c_i486 = wasm_i486_load(buf, size, c->c_argv, wasm_envp,
+		    path);
 		printf("wasm: spawn i486 load %s\n",
 		    c->c_i486 != NULL ? "ok" : "FAILED");
 		kmem_free(buf, size);
@@ -1772,6 +1786,9 @@ wasm_user_svc(int nr, int argp)
 		break;
 	case SYS_listen:
 		error = sys_listen(l, uap, &rv);
+		break;
+	case SYS_shutdown:
+		error = sys_shutdown(l, uap, &rv);
 		break;
 	case SYS_connect: {
 		/*
