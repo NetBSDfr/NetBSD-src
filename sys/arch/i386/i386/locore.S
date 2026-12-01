@@ -1332,7 +1332,31 @@ ENTRY(start_pvh)
 	shrl $2, %ecx
 	rep movsl
 
-	/* Copy cmdline_paddr after hvm_start_info */
+	/* Copy hvm_modlist_entry[] after hvm_start_info */
+	xorl %ecx, %ecx
+	movl %ecx, START_INFO_MODLIST_PADDR(%eax)
+	movl START_INFO_NR_MODULES(%eax), %ecx	/* Get nr_modules */
+	testl %ecx, %ecx			/* if(nr_modules == 0) */
+	jz .head_copies				/* no modules: still copy cmdline+memmap, skip the loop */
+	movl %edi, START_INFO_MODLIST_PADDR(%eax) /* Set new modlist_paddr in hvm_start_info */
+	movl START_INFO_MODLIST_PADDR(%ebx), %esi
+	pushl %eax
+	movl $HVM_MODLIST_ENTRY_SIZE, %eax	/* eax = sizeof(hvm_modlist_entry) */
+	mull %ecx				/* eax * ecx => edx:eax */
+	movl %eax, %ecx
+	shrl $2, %ecx
+	rep movsl
+	popl %eax
+
+.head_copies:
+	/*
+	 * Copy the boot cmdline and memmap into the HEAD now, before the
+	 * (possibly huge) module payloads below.  start_pvh runs in 32-bit
+	 * flat mode (paging off), so any source PA < 4G is addressable;
+	 * keeping cmdline and memmap up front makes the head contiguous and
+	 * bounded ahead of the payload tail, with the same layout as amd64.
+	 * imull keeps %ebx (source hvm_start_info) live for the loop below.
+	 */
 	movl CMDLINE_PADDR(%ebx), %esi
 	movl %edi, CMDLINE_PADDR(%eax)	/* Set new cmdline_paddr in hvm_start_info */
 .cmdline_copy:
@@ -1342,19 +1366,76 @@ ENTRY(start_pvh)
 	jne .cmdline_copy
 
 	/* Copy memmap_paddr after cmdline (only if hvm_start_info->version != 0) */
-	xorl %ecx, %ecx
-	cmpl START_INFO_VERSION(%ebx), %ecx
-	je .save_hvm_info
+	movl START_INFO_VERSION(%ebx), %ecx
+	testl %ecx, %ecx
+	je .mod_count
 	pushl %eax
 	movl MMAP_PADDR(%ebx), %esi
 	movl %edi, MMAP_PADDR(%eax)	/* Set new memmap_paddr in hvm_start_info */
 	movl MMAP_ENTRIES(%ebx), %eax	/* Get memmap_entries */
-	movl $MMAP_ENTRY_SIZE, %ebx
-	mull %ebx			/* eax * ebx => edx:eax */
+	imull $MMAP_ENTRY_SIZE, %eax	/* entries * size */
 	movl %eax, %ecx
 	shrl $2, %ecx
 	rep movsl
 	popl %eax
+.mod_count:
+
+	/*
+	 * Copy the module payloads last, appended after the head.  The
+	 * x86_add_xen_modules() code later walks the copied modlist and
+	 * finds every payload inside the blob, which [__kernel_end, eblob)
+	 * excludes from the free-memory clusters (see
+	 * x86_add_xen_ram_cluster).  The loop below is a do/while, so skip
+	 * it entirely when there are no modules (a plain disk boot), or it
+	 * runs once and dereferences a NULL module list.
+	 */
+	movl START_INFO_NR_MODULES(%ebx), %ecx
+	testl %ecx, %ecx
+	je .modlist_copy_done
+	xorl %ecx, %ecx				/* ecx = i = 0 */
+.module_copy:
+	/* eax points to our hvm_start_info */
+	/* ecx is our counter (i) */
+	/* Copy the module */
+	movl START_INFO_MODLIST_PADDR(%eax), %edx /* edx = &hvm_modlist_entry[0] */
+	pushl %eax
+	movl $HVM_MODLIST_ENTRY_SIZE, %eax	/* eax = sizeof(hvm_modlist_entry) */
+	pushl %ecx
+	pushl %edx
+	mull %ecx				/* eax * ecx => edx:eax */
+	popl %edx
+	addl %eax, %edx				/* edx = &hvm_modlist_entry[i] */
+	popl %ecx
+	/* Copy the module's cmdline */
+	movl MODLIST_ENTRY_CMDLINE(%edx), %esi
+	xorl %eax, %eax
+	movl %eax, MODLIST_ENTRY_CMDLINE(%edx)	/* hvm_modlist_entry[i].cmdline = NULL */
+	cmpl %eax, %esi
+	popl %eax
+	je .module_cmdline_copy_done
+	movl %edi, MODLIST_ENTRY_CMDLINE(%edx)	/* Set new cmdline_paddr in hvm_modlist_entry */
+	pushl %eax
+.module_cmdline_copy:
+	movb (%esi), %al
+	movsb
+	cmp $0, %al
+	jne .module_cmdline_copy
+	popl %eax
+.module_cmdline_copy_done:
+	/* Copy the module's content */
+	movl MODLIST_ENTRY_PADDR(%edx), %esi	/* esi = hvm_modlist_entry[i].paddr */
+	movl %edi, MODLIST_ENTRY_PADDR(%edx)	/* Set new paddr in hvm_modlist_entry */
+	pushl %ecx
+	movl MODLIST_ENTRY_SIZE(%edx), %ecx	/* ecx = hvm_modlist_entry[i].size */
+	rep movsb
+	popl %ecx
+	inc %ecx				/* i++ */
+	pushl %eax
+	movl START_INFO_NR_MODULES(%ebx), %eax	/* eax = nr_modules */
+	cmpl %eax, %ecx				/* if (ecx != nr_modules) */
+	popl %eax
+	jne .module_copy			/*   goto module_copy */
+.modlist_copy_done:
 
 .save_hvm_info:
 	/*

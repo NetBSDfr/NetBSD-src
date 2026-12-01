@@ -75,6 +75,7 @@ __KERNEL_RCSID(0, "$NetBSD: machdep.c,v 1.849.2.1 2026/07/19 15:57:28 martin Exp
 #include "opt_cpureset_delay.h"
 #include "opt_ddb.h"
 #include "opt_kgdb.h"
+#include "opt_md.h"
 #include "opt_mtrr.h"
 #include "opt_modular.h"
 #include "opt_multiboot.h"
@@ -1284,6 +1285,21 @@ init386(paddr_t first_avail)
 	 * We must do this before loading pages into the VM system.
 	 */
 	pmap_bootstrap((vaddr_t)atdevbase + IOM_SIZE);
+
+#if defined(XEN) && (defined(MODULAR) || \
+    (defined(XENPVHVM) || defined(XENPVH)) && \
+    defined(MEMORY_DISK_HOOKS) && defined(MEMORY_DISK_DYNAMIC))
+	/*
+	 * Register PVH boot modules (RAM-disk image, loadable modules)
+	 * only now: x86_add_xen_modules() addresses the payloads through
+	 * the kernel map (direct map on amd64, KERNBASE linear map here),
+	 * which pmap_bootstrap() just established.
+	 */
+	if (pvh_boot) {
+		extern void x86_add_xen_modules(void);
+		x86_add_xen_modules();
+	}
+#endif
 
 	/*
 	 * Initialize RNG to get entropy ASAP either from CPU

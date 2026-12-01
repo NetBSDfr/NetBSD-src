@@ -1,8 +1,21 @@
 include "arch/i386/conf/MICROVM"
 include "arch/x86/conf/files.tslog"
 
+# amd64's MICROVM (upstream) carries these; i386's does not.  They gate the
+# PVH module path (x86_add_xen_modules: QEMU -initrd becomes the md root)
+# and the dynamic memory disk.  Kept here so conf/MICROVM stays identical
+# to netbsd-11.
+options	MEMORY_DISK_HOOKS	# enable md specific hooks
+options	MEMORY_DISK_DYNAMIC	# enable dynamic resizing
+
+# Tracing support for ktrace(1)
+options	KTRACE
+
 # Paravirtual clock available in KVM
 pvclock* at pv?
+
+# QEMU firmware config interface
+qemufwcfg*	at pv?
 
 # tslog(4) boot-time event tracing facility
 #options	TSLOG

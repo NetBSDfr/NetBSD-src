@@ -233,8 +233,15 @@ void x86_add_xen_modules(void);
  * Module payloads sit far above the boot-time KVA window; they must be
  * addressed through the kernel direct map, not the KERNBASE alias.
  * Requires pmap_bootstrap() to have run (pmap_direct_base valid).
+ * On i386 there is no separate direct map (__HAVE_DIRECT_MAP unset):
+ * the kernel map itself is the permanent KERNBASE + PA linear mapping,
+ * so the alias stays valid and is exactly what we want.
  */
+#ifdef __HAVE_DIRECT_MAP
 #define MOD_VA(pa)	(void *)(uintptr_t)PMAP_DIRECT_MAP((uintptr_t)(pa))
+#else
+#define MOD_VA(pa)	(void *)(uintptr_t)((uintptr_t)(pa) + KERNBASE)
+#endif
 
 void
 x86_add_xen_modules(void)
@@ -246,16 +253,19 @@ x86_add_xen_modules(void)
 	/*
 	 * hvm_start_info points into the boot-time KVA window, which
 	 * pmap_bootstrap() tore down; rebase it onto the direct map.
+	 * On i386 the global already holds a permanent KERNBASE VA.
 	 */
+#ifdef __HAVE_DIRECT_MAP
 	hvm_start_info = (void *)PMAP_DIRECT_MAP(
 	    (uintptr_t)hvm_start_info - KERNBASE);
+#endif
 
 	if (hvm_start_info->nr_modules == 0) {
 		aprint_verbose("No Xen module info at boot\n");
 		return;
 	}
 	aprint_debug("%d Xen module(s) at boot\n", hvm_start_info->nr_modules);
-	modlist = (void *)PMAP_DIRECT_MAP((uintptr_t)hvm_start_info->modlist_paddr);
+	modlist = MOD_VA(hvm_start_info->modlist_paddr);
 	for (i = 0; i < hvm_start_info->nr_modules; i++) {
 		if (memcmp(MOD_VA(modlist[i].paddr),
 			    "\177ELF", 4) == 0) {
@@ -283,9 +293,9 @@ x86_add_xen_modules(void)
 #endif
 #if defined(MEMORY_DISK_HOOKS) && defined(MEMORY_DISK_DYNAMIC)
 #define IMGBLKSIZE 512
-		} else if (memcmp((char *)PMAP_DIRECT_MAP((uintptr_t)modlist[i].paddr + IMGBLKSIZE),
+		} else if (memcmp((char *)MOD_VA((uintptr_t)modlist[i].paddr + IMGBLKSIZE),
 			    "EFI PART", 8) == 0) {
-			const uintptr_t base = PMAP_DIRECT_MAP((uintptr_t)modlist[i].paddr);
+			const uintptr_t base = (uintptr_t)MOD_VA(modlist[i].paddr);
 			/*
 			 * https://en.wikipedia.org/wiki/GUID_Partition_Table
 			 * +512 bytes  - LBA 1 -> GPT header
@@ -297,7 +307,7 @@ x86_add_xen_modules(void)
 			uint64_t offset = *(const uint64_t *)(base + 2 * IMGBLKSIZE + 0x20);
 			if (offset * IMGBLKSIZE < modlist[i].size) {
 				md_root_setconf(
-				    (void *)(base + offset * IMGBLKSIZE),
+				    (void *)(uintptr_t)(base + offset * IMGBLKSIZE),
 				    modlist[i].size - offset * IMGBLKSIZE);
 			} else {
 				md_root_setconf((void *)base, modlist[i].size);
