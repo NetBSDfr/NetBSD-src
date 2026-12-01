@@ -857,6 +857,37 @@ wasm_child_reap(struct wasm_child *c)
 	memset(c, 0, sizeof(*c));
 }
 
+/*
+ * wasm_fd_teardown_nonblock: force FNONBLOCK on every open file before the
+ * exiting child's fd_free().  Closing a pty slave otherwise runs ttylclose()
+ * -> ttywflush(), which blocks draining the output queue to the master --
+ * but the master's holder (e.g. the tmux server) cannot be scheduled while
+ * this child slice runs synchronously, so the drain never completes and the
+ * child's exit wedges (no prompt after `exit` in tmux).  With FNONBLOCK set,
+ * ttylclose flushes the queues instead of waiting for the peer.
+ */
+static void
+wasm_fd_teardown_nonblock(void)
+{
+	filedesc_t *fdp = curlwp->l_fd;
+	fdtab_t *dt;
+	fdfile_t *ff;
+	file_t *fp;
+	int fd;
+
+	if (fdp == NULL)
+		return;
+	dt = fdp->fd_dt;
+	for (fd = 0; fd < dt->dt_nfiles; fd++) {
+		ff = dt->dt_ff[fd];
+		if (ff == NULL)
+			continue;
+		fp = ff->ff_file;
+		if (fp != NULL)
+			fp->f_flag |= FNONBLOCK;
+	}
+}
+
 static void
 wasm_child_trampoline(void *arg)
 {
@@ -909,7 +940,7 @@ wasm_run_child(int32_t idx)
 	struct wasm_child *c;
 	struct proc *oldp;
 	filedesc_t *oldfd;
-	int g, oldchild, oldsp, oldreader;
+	int g, oldchild, oldsp, oldreader, saved_depth;
 
 	if (idx < 0 || idx >= WASM_CHILD_MAX)
 		return EINVAL;
@@ -934,15 +965,20 @@ wasm_run_child(int32_t idx)
 	curlwp->l_fd = c->c_proc->p_fd;
 
 	wasm_sp_save(&wasm_slice_sp);
-	/* Run the child slice at engine-depth 0: the init epoch may be
-	 * JSPI-suspended with a stale nonzero depth, which would make the
-	 * child's cpu_switchto skip its guard and let wasm_engine_throw
-	 * escape to JS.  Restore the outer depth for the suspended epoch. */
-	{
-		int saved_depth = wasm_engine_depth_suspend();
-		g = wasm_engine_guarded(wasm_child_trampoline, c);
-		wasm_engine_depth_resume(saved_depth);
-	}
+	/*
+	 * Run the child slice -- and its exit teardown -- at engine-depth 0.
+	 * The init epoch may be JSPI-suspended with a stale nonzero depth;
+	 * at nonzero depth the child's cpu_switchto takes the unwind path
+	 * (wasm_engine_throw), and once the guarded frame below has popped
+	 * that throw escapes to JS as an uncaught WebAssembly.Exception.
+	 * This bit on exit: the guarded frame catches the guest's exit
+	 * unwind (g=1), depth was then restored, and fd_free() -- closing
+	 * the pty, which signals the pane's shell -- scheduled the idle LWP
+	 * and threw with no guard left.  Keep depth 0 through the teardown
+	 * so cpu_switchto simply returns; restore only at the exits.
+	 */
+	saved_depth = wasm_engine_depth_suspend();
+	g = wasm_engine_guarded(wasm_child_trampoline, c);
 	if (g != 0)
 		wasm_sp_restore(&wasm_slice_sp);
 	wasm_slice_sp = oldsp;
@@ -961,10 +997,12 @@ wasm_run_child(int32_t idx)
 		wasm_current_child = oldchild;
 		wasm_console_reader = oldreader;
 		c->c_running = 0;
+		wasm_engine_depth_resume(saved_depth);
 		return 0;
 	}
 
-	/* exit1-style fd teardown, still in child context */
+	/* exit1-style fd teardown, still in child context, still at depth 0 */
+	wasm_fd_teardown_nonblock();
 	fd_free();
 	c->c_proc->p_fd = NULL;
 	curlwp->l_fd = oldfd;
@@ -976,6 +1014,7 @@ wasm_run_child(int32_t idx)
 	if (g == 0)
 		c->c_exitcode = c->c_rv;
 	c->c_proc->p_stat = SZOMB;
+	wasm_engine_depth_resume(saved_depth);
 	return 0;
 }
 
