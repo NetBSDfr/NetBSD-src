@@ -145,6 +145,7 @@ extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
 extern void wasm_clock_tick(void);
 extern int wasm_child_sigterm(void);
+extern pid_t wasm_tty_fg_pgid;
 extern void wasm_child_run_pending(void);
 extern int wasm_child_exited_count(void);
 extern void nullcn_get_termios(void *);
@@ -1037,6 +1038,21 @@ wasm_i486_syscall(struct i486_vm *vm)
 			if (p != NULL) {
 				uint32_t pg = curlwp->l_proc->p_pgid;
 				memcpy(p, &pg, 4);
+			}
+			break;
+		case 0x80047478u:		/* TIOCSPGRP */
+			/*
+			 * Record the tty's foreground process group so Ctrl-C
+			 * (wasm_fg_intr) can signal the whole foreground job,
+			 * not just whichever slice happens to be running.
+			 * The null console's tty layer tracks no fg pgrp, so
+			 * the shim owns this state; ksh updates it on every
+			 * tcsetpgrp() (job start and tty reclaim).
+			 */
+			if (p != NULL) {
+				uint32_t pg;
+				memcpy(&pg, p, 4);
+				wasm_tty_fg_pgid = (pid_t)pg;
 			}
 			break;
 		case 0x40087468u:		/* TIOCGWINSZ */

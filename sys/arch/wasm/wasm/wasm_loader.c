@@ -1040,6 +1040,15 @@ wasm_run_child(int32_t idx)
 	wasm_console_reader = oldreader;
 	c->c_running = 0;
 	c->c_exited = 1;
+	/*
+	 * The exit above (fd_free) closed this child's pipe and socket
+	 * fds: bump the activity counter so a POLL-blocked reader
+	 * re-probes and sees EOF.  The SYS_exit case unwinds via
+	 * wasm_engine_throw() before the tail switch can bump it, so a
+	 * writer exiting with no other activity left pipe readers
+	 * asleep until the next console input or network frame.
+	 */
+	wasm_activity++;
 	if (g == 0)
 		c->c_exitcode = c->c_rv;
 	c->c_proc->p_stat = SZOMB;
@@ -1126,6 +1135,8 @@ wasm_child_runnable(int32_t idx)
 	 * concurrency mode; the single-threaded base demo never blocks here.
 	 */
 	if (c->c_block && wasm_concurrency) {
+		if (c->c_sigterm)
+			return 1;	/* Ctrl-C pending: run it so it dies */
 		switch (c->c_block_reason) {
 		case WASM_CBLOCK_CONSOLE:
 			return wasm_console_has_input();
@@ -1302,12 +1313,44 @@ wasm_sigsuspend_block(void)
  * run (no signal delivery yet), so this is the default-action path:
  * the command dies as if killed by SIGINT and the shell resumes.
  */
+/*
+ * Foreground process group of the console, captured from the guest's
+ * TIOCSPGRP in the i486 ioctl shim (the null console's tty layer tracks
+ * no fg pgrp).  0 until a shell first binds a job to the tty.
+ */
+pid_t	wasm_tty_fg_pgid;
+
 void	wasm_fg_intr(void);
 void
 wasm_fg_intr(void)
 {
 	struct wasm_child *c;
+	int i;
 
+	/*
+	 * Ctrl-C is SIGINT to the tty's foreground process group.  Mark
+	 * every live child in the group recorded from TIOCSPGRP to die
+	 * at its next syscall boundary; a blocked member is made runnable
+	 * again by wasm_child_runnable's c_sigterm check, so ^C now stops
+	 * a fully-blocked foreground job (a pipeline waiting on a pipe),
+	 * not just the running slice.  The prompt reader is skipped: the
+	 * interactive shell lives in its own group, and a child blocked
+	 * on console input is the reader even when groups coincide.
+	 */
+	if (wasm_tty_fg_pgid > 0) {
+		for (i = 0; i < WASM_CHILD_MAX; i++) {
+			c = &wasm_children[i];
+			if (c->c_proc == NULL || c->c_exited)
+				continue;
+			if (c->c_proc->p_pgid != wasm_tty_fg_pgid)
+				continue;
+			if (c->c_block &&
+			    c->c_block_reason == WASM_CBLOCK_CONSOLE)
+				continue;
+			c->c_sigterm = 1;
+		}
+		return;
+	}
 	if (wasm_console_reader || wasm_current_child < 0)
 		return;			/* prompt reader or init: leave it */
 	c = &wasm_children[wasm_current_child];
