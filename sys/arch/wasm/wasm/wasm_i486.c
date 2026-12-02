@@ -115,7 +115,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
  * guest that genuinely needs >20 MB of address space (e.g. the tmux
  * server, which mmaps the 2 MB terminfo.cdb on top of six library spans)
  * would now fail to allocate. */
-#define	I486_REGION_SIZE	(20u << 20)
+#define	I486_REGION_SIZE	(32u << 20)
 #define	I486_GUEST_BASE		0x08048000u	/* TEXTBASE, ld(1) i386 */
 #define	I486_BRK_RESERVE	(2u << 20)
 #define	I486_TLS_MAX		4096
@@ -282,6 +282,10 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS_pipe2]		= I486_PTR(0),
 	[SYS___getvfsstat90]	= I486_PTR(0),
 	[SYS_poll]		= I486_PTR(0),
+	/* __pollts50(fds, nfds, ts, mask): pollfd array and timespec are
+	 * guest pointers; without this ssh's KEX-timeout poll reads a bogus
+	 * fd array and never sees readable socket data. */
+	[SYS___pollts50]	= I486_PTR(0) | I486_PTR(2),
 };
 
 /*

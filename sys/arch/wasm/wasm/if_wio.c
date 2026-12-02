@@ -134,6 +134,7 @@ uint32_t wasm_net_rxbuflen(void);
 
 /* Called from wasm_net_drain() (wasm_loader.c) and autoconf (ioconf.h). */
 void	wio_rx_drain(void);
+int	wio_rx_pending(void);
 void	wioattach(int);
 
 uint32_t
@@ -230,6 +231,22 @@ wio_output(struct ifnet *ifp, struct mbuf *m, const struct sockaddr *dst,
 	m_freem(m);
 
 	return 0;
+}
+
+/*
+ * True when the host has queued at least one whole inbound frame that the
+ * guest has not drained yet.  wasm_child_runnable() polls this so a child
+ * blocked in poll()/read() on a socket wakes when host-delivered data
+ * arrives (the ring write happens in a host callback, not a syscall, so
+ * nothing else makes the waiter runnable).
+ */
+int
+wio_rx_pending(void)
+{
+
+	if (wio0ifp == NULL)
+		return 0;
+	return wio_rd32(&wasm_net_ring[4]) != wio_rd32(&wasm_net_ring[0]);
 }
 
 /*

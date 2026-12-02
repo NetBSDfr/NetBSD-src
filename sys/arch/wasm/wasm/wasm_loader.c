@@ -172,7 +172,7 @@ wasm_sock_svc_p(int nr)
 	case SYS_connect: case SYS_accept: case SYS_sendto:
 	case SYS_recvfrom: case SYS_getsockname: case SYS_getpeername:
 	case SYS_setsockopt: case SYS_readv: case SYS_writev:
-	case SYS_poll:
+	case SYS_poll: case SYS___pollts50:
 		return true;
 	default:
 		return false;
@@ -184,6 +184,7 @@ void	ip_input_drain(void);
 
 /* arch/wasm/wasm/if_wio.c: move host-delivered inbound packets onto ip_pktq. */
 void	wio_rx_drain(void);
+int	wio_rx_pending(void);
 
 /*
  * Drain the IPv4 input queue.  looutput does not deliver loopback frames
@@ -1120,9 +1121,14 @@ wasm_child_runnable(int32_t idx)
 			/* A poll()/pty-read waiter: wake on console input or
 			 * when any child has produced activity (a peer wrote to
 			 * the fd it waits on).  Not on child_exited -- an
-			 * unreaped child would keep it runnable and spin. */
+			 * unreaped child would keep it runnable and spin.  Also
+			 * wake when the host has queued an inbound network frame:
+			 * the relay writes the rx ring from a node callback (no
+			 * syscall, no activity bump), so a socket reader would
+			 * sleep forever and the frame would never be drained. */
 			return wasm_console_has_input() ||
-			    wasm_activity != c->c_block_activity;
+			    wasm_activity != c->c_block_activity ||
+			    wio_rx_pending();
 		default:
 			return 1;	/* YIELD/SOCKET/NONE: run it */
 		}
@@ -1464,7 +1470,7 @@ wasm_user_svc(int nr, int argp)
 		for (;;) {
 			const struct sys_read_args *ra = uap;
 			file_t *fp;
-			int ispipe = 0, wasnb = 0;
+			int ispipe = 0, wasnb = 0, wasnbio = 0;
 
 			fp = fd_getfile(SCARG(ra, fd));
 			if (fp != NULL) {
@@ -1479,14 +1485,42 @@ wasm_user_svc(int nr, int argp)
 				if (ispipe) {
 					wasnb = (fp->f_flag & FNONBLOCK) != 0;
 					fp->f_flag |= FNONBLOCK;
-				}
+					/*
+					 * A socket read honours so_state SS_NBIO,
+					 * not f_flag (soo_read -> soreceive tests the
+					 * socket state; same trap as do_sys_accept,
+					 * see the SYS_accept comment).  Without it a
+					 * blocking socket read with an empty rcvbuf
+					 * cv_sleeps in sbwait: no runnable LWP can
+					 * wake it in the epoch model, so the slice
+					 * never returns and the host event loop
+					 * starves (seen as ssh hanging after its
+					 * banner, relay connect never firing).
+					 */
+					if (fp->f_type == DTYPE_SOCKET) {
+						struct socket *so = fp->f_socket;
+						solock(so);
+						wasnbio = (so->so_state &
+						    SS_NBIO) != 0;
+						so->so_state |= SS_NBIO;
+						sounlock(so);
+					}
+					}
 				fd_putfile(SCARG(ra, fd));
 			}
 			error = sys_read(l, ra, &rv);
-			if (ispipe && !wasnb) {
+			if (ispipe) {
 				fp = fd_getfile(SCARG(ra, fd));
 				if (fp != NULL) {
-					fp->f_flag &= ~FNONBLOCK;
+					if (!wasnb)
+						fp->f_flag &= ~FNONBLOCK;
+					if (fp->f_type == DTYPE_SOCKET &&
+					    !wasnbio) {
+						struct socket *so = fp->f_socket;
+						solock(so);
+						so->so_state &= ~SS_NBIO;
+						sounlock(so);
+					}
 					fd_putfile(SCARG(ra, fd));
 				}
 			}
@@ -1986,10 +2020,15 @@ wasm_user_svc(int nr, int argp)
 	case SYS_kqueue:
 		error = sys_kqueue(l, uap, &rv);
 		break;
+	case SYS_minherit:
+		/* ssh uses MINHERIT_ZERO on secret buffers (explicit_bzero);
+		 * the kernel implements it, the shim just lacked the route. */
+		error = sys_minherit(l, uap, &rv);
+		break;
 	case SYS___getvfsstat90:
 		error = sys___getvfsstat90(l, uap, &rv);
 		break;
-	case SYS_poll: {
+	case SYS_poll: case SYS___pollts50: {
 		/*
 		 * Blocking poll: the epoch model cannot cv_sleep in-kernel
 		 * (no runnable LWP wakes the slice), so probe non-blocking
@@ -1998,9 +2037,30 @@ wasm_user_svc(int nr, int argp)
 		 * then retry -- the same shape as the SYS_read pipe path.
 		 * A finite timeout gets a monotonic deadline; -1 waits
 		 * forever.  tmux's libevent uses this after kqueue probing.
+		 * __pollts50 (ssh's KEX timeout) carries the deadline as a
+		 * timespec instead of ms; the sigmask is dropped (no async
+		 * signals in the epoch model, see SYS_paccept).
 		 */
-		struct sys_poll_args la = *(const struct sys_poll_args *)uap;
-		int to = SCARG(&la, timeout);
+		struct sys_poll_args la;
+		int to;
+
+		if (nr == SYS___pollts50) {
+			const struct sys___pollts50_args *pa = uap;
+			const struct timespec *ts = SCARG(pa, ts);
+
+			SCARG(&la, fds) = SCARG(pa, fds);
+			SCARG(&la, nfds) = SCARG(pa, nfds);
+			if (ts == NULL)
+				to = -1;
+			else {
+				int64_t ms = (int64_t)ts->tv_sec * 1000 +
+				    ts->tv_nsec / 1000000;
+				to = ms > INT_MAX || ms < 0 ? -1 : (int)ms;
+			}
+		} else {
+			la = *(const struct sys_poll_args *)uap;
+			to = SCARG(&la, timeout);
+		}
 		struct timespec deadline, nowts;
 		int have_deadline = 0;
 
