@@ -144,8 +144,14 @@ static uint8_t nullcn_tios[44] = {
 	0x02, 0x00, 0x00, 0x00,		/* c_oflag */
 	0x17, 0x01, 0x00, 0x00,		/* c_cflag */
 	0x8e, 0x05, 0x00, 0x00,		/* c_lflag = ICANON|ISIG|ECHO|ECHOE|ECHOK|IEXTEN */
-	0x00, 0x03, 0x7f, 0x15, 0x00, 0x04,	/* cc: VINTR=^C VERASE VKILL VEOF=^D */
-	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,	/* cc[6..19] */
+	/* cc[] in termios.h order (VEOF=0 ... VSTATUS=18), matching
+	 * ttydefchars: ksh's line editor reads VINTR (cc[8]) to learn the
+	 * interrupt char -- an earlier layout put ^C at cc[1] (VEOL), so
+	 * ksh saw VINTR=0, kept ISIG off, and inserted ^C into the next
+	 * command line instead of aborting it. */
+	0x04, 0xff, 0xff, 0x7f, 0x17, 0x15, 0x12, 0x00,	/* VEOF VEOL VEOL2 VERASE VWERASE VKILL VREPRINT - */
+	0x03, 0x1c, 0x1a, 0x19, 0x11, 0x13, 0x16, 0x0f,	/* VINTR VQUIT VSUSP VDSUSP VSTART VSTOP VLNEXT VDISCARD */
+	0x01, 0x00, 0x14, 0x00,		/* VMIN VTIME VSTATUS - */
 	0x11, 0x00, 0x00, 0x00,		/* c_ispeed = 17 */
 	0x11, 0x00, 0x00, 0x00		/* c_ospeed = 17 */
 };
@@ -174,6 +180,9 @@ nullcn_set_termios(const void *src)
 #define	TECHO		(TIOS_FLAG(TIOS_LFLAG) & 0x00000008u)	/* ECHO */
 #define	TISIG		(TIOS_FLAG(TIOS_LFLAG) & 0x00000080u)	/* ISIG */
 #define	TICRNL		(TIOS_FLAG(TIOS_IFLAG) & 0x00000100u)	/* ICRNL */
+#define	TCC(i)		nullcn_tios[16 + (i)]	/* cc[]: VEOF=0 VINTR=8 */
+#define	TVINTR		TCC(8)
+#define	TVEOF		TCC(0)
 
 void	nullcnputc(dev_t, int);		/* defined below */
 
@@ -220,7 +229,7 @@ wasm_console_input(int c)
 
 	/* ISIG: VINTR interrupts the foreground command.  In raw mode (ISIG
 	 * off) ^C is delivered to the reader as an ordinary byte instead. */
-	if (TISIG && c == 0x03) {
+	if (TISIG && TVINTR != 0 && c == TVINTR) {
 		if (TECHO) {
 			nullcnputc(NODEV, '^');
 			nullcnputc(NODEV, 'C');
@@ -257,7 +266,7 @@ wasm_console_input(int c)
 		nullcn_flush_line(1);
 		return 1;
 	}
-	if (c == 0x04) {		/* VEOF */
+	if (TVEOF != 0 && c == TVEOF) {	/* VEOF */
 		if (nullcn_llen > 0)
 			nullcn_flush_line(0);
 		else
