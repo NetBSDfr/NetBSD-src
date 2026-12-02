@@ -183,8 +183,13 @@ wasm_sock_svc_p(int nr)
 void	ip_input_drain(void);
 
 /* arch/wasm/wasm/if_wio.c: move host-delivered inbound packets onto ip_pktq. */
-void	wio_rx_drain(void);
+int	wio_rx_drain(void);
 int	wio_rx_pending(void);
+
+/* Bumped when a child may have produced inter-process data (write/connect/
+ * ...) or when the net drain delivered host frames: wakes poll-blocked
+ * peers to re-probe.  Declared early for wasm_net_drain; used below. */
+static uint64_t wasm_activity;
 
 /*
  * Drain the IPv4 input queue.  looutput does not deliver loopback frames
@@ -199,6 +204,7 @@ int	wio_rx_pending(void);
 static void
 wasm_net_drain(void)
 {
+	int n;
 
 	/*
 	 * ip_input() and the TCP drop-and-reacquire pairs run with
@@ -211,9 +217,20 @@ wasm_net_drain(void)
 	 * softnet_lock around the drain to honour the contract.
 	 */
 	mutex_enter(softnet_lock);
-	wio_rx_drain();
+	n = wio_rx_drain();
 	ip_input_drain();
 	mutex_exit(softnet_lock);
+	/*
+	 * Host-delivered frames landed in some socket's so_rcv.  Bump the
+	 * activity counter so poll-blocked children re-run and re-probe:
+	 * wio_rx_pending() alone is not enough, because this drain (any
+	 * process's syscall entry) empties the ring before the sleeper's
+	 * runnable check runs, and the sleeper would never learn its socket
+	 * became readable (seen as ssh polling forever with 1120 bytes
+	 * sitting in so_rcv).
+	 */
+	if (n > 0)
+		wasm_activity++;
 }
 
 /* wasm_callin.s: call_indirect into the user module's _start */
@@ -407,9 +424,6 @@ struct wasm_child {
 
 static struct wasm_child wasm_children[WASM_CHILD_MAX];
 static int wasm_current_child = -1;	/* running child index, -1 = init */
-static uint64_t wasm_activity;	/* bumped when a child may have produced
-					 * inter-process data (write/connect/...):
-					 * wakes poll-blocked peers to re-probe */
 static int wasm_console_reader;		/* current child is blocked reading
 					 * the console (the prompt reader):
 					 * Ctrl-C must not terminate it -- the

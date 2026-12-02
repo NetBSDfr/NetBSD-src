@@ -133,7 +133,7 @@ uint32_t wasm_net_rxbuf(void);
 uint32_t wasm_net_rxbuflen(void);
 
 /* Called from wasm_net_drain() (wasm_loader.c) and autoconf (ioconf.h). */
-void	wio_rx_drain(void);
+int	wio_rx_drain(void);
 int	wio_rx_pending(void);
 void	wioattach(int);
 
@@ -253,15 +253,19 @@ wio_rx_pending(void)
  * Drain the inbound ring.  Called from wasm_net_drain() at every syscall
  * entry, before ip_input_drain(), so freshly received packets are on
  * ip_pktq before that runs.  Enqueues whole frames only; a partial frame
- * (host mid-append) is left for the next drain.
+ * (host mid-append) is left for the next drain.  Returns the number of
+ * frames moved (wasm_net_drain bumps the activity counter on that, so
+ * poll-blocked socket readers wake even when another process did the
+ * drain and emptied the ring).
  */
-void
+int
 wio_rx_drain(void)
 {
 	struct ifnet *ifp = wio0ifp;
+	int n = 0;
 
 	if (ifp == NULL)
-		return;
+		return 0;
 
 	for (;;) {
 		uint32_t head = wio_rd32(&wasm_net_ring[4]);
@@ -309,7 +313,9 @@ wio_rx_drain(void)
 			continue;
 		}
 		if_statadd2(ifp, if_ipackets, 1, if_ibytes, len);
+		n++;
 	}
+	return n;
 }
 
 void
