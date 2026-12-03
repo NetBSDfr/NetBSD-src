@@ -6,3 +6,5 @@ rootimg*.bin
 *.bak
 *.bak-*
 *.refactor-era
+img/
+*.img

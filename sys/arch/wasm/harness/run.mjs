@@ -10,17 +10,32 @@ const hdr = fs.readFileSync(
   '/home/imil/src/NetBSD-src/sys/arch/wasm/include/rootimg.h', 'utf8');
 const ROOT_BASE = parseInt(hdr.match(/#define\s+WASM_ROOTIMG_ADDR\s+0x([0-9a-f]+)u?/)[1], 16);
 const ROOT_SIZE = parseInt(hdr.match(/#define\s+WASM_ROOTIMG_SIZE\s+0x([0-9a-f]+)u?/)[1], 16);
-// argv[3] is a root image: a bare name (base, rescue, wasm) resolves to
-// wasmrun/rootimg-<name>.bin; anything containing '/' is used as a path.
+// argv[3] is a root image: a bare name resolves to wasmrun/img/<name>.img (a
+// raw smolBSD GPT+FFS disk); anything containing '/' is used as a path.  We
+// stage the FFS wedge straight out of the disk at its GPT partition offset --
+// no dd'd rootimg-<name>.bin, no duplicate file.  A raw FFS blob (no GPT
+// header) is staged from offset 0.
 const ROOTDIR = '/home/imil/tmp/maki/wasmrun';
+const IMGDIR = `${ROOTDIR}/img`;
 const arg3 = process.argv[3] || 'base';
-const imgPath = arg3.includes('/') ? arg3 : `${ROOTDIR}/rootimg-${arg3}.bin`;
-const rootimg = fs.readFileSync(imgPath);
+const imgPath = arg3.includes('/') ? arg3 : `${IMGDIR}/${arg3}.img`;
+const disk = fs.readFileSync(imgPath);
+// FFS wedge start = first GPT partition entry's StartingLBA * 512.
+function ffsStart(b) {
+  if (b.length < 1024 + 128 || b.toString('latin1', 512, 520) !== 'EFI PART')
+    return 0;					// not a GPT disk: raw FFS blob
+  const entryOff = Number(b.readBigUInt64LE(512 + 72)) * 512;	// PartitionEntryLBA
+  if (entryOff + 40 > b.length)
+    return 0;
+  return Number(b.readBigUInt64LE(entryOff + 32)) * 512;	// entry 1 StartingLBA
+}
+const ffsOff = ffsStart(disk);
+const rootimg = disk.subarray(ffsOff);
 if (rootimg.length > ROOT_SIZE)
   throw new Error(`rootimg size ${rootimg.length} > staged region ${ROOT_SIZE}`);
-const memory = new WebAssembly.Memory({ initial: 16384, maximum: 16384 }); // 1GB (root region ends at 896MB)
+const memory = new WebAssembly.Memory({ initial: 32768, maximum: 32768 }); // 2GB (root region [1.5GB,2GB))
 new Uint8Array(memory.buffer, ROOT_BASE, rootimg.length).set(rootimg);
-console.error(`[host] staged ${rootimg.length} byte root image at 0x${ROOT_BASE.toString(16)} (md0 region ${ROOT_SIZE})`);
+console.error(`[host] staged ${rootimg.length} byte root image from ${imgPath}@0x${ffsOff.toString(16)} at 0x${ROOT_BASE.toString(16)} (md0 region ${ROOT_SIZE})`);
 let halted = false;
 const JSPI = typeof WebAssembly.Suspending === 'function'
   && typeof WebAssembly.promising === 'function';

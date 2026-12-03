@@ -48,10 +48,11 @@ const say = (s) => term.write('\r\n[host] ' + s + '\r\n');
 // travels in the ?root= query param so a reload re-boots the same image and
 // the URL is shareable.  Each name maps to ./rootimg-<name>.bin (a symlink
 // in this dir to the image under ../).
-const ROOTS = ['base', 'rescue'];
+const ROOTS = ['rescue-i386', 'bsdshell-i386'];
 const params = new URLSearchParams(location.search);
-let rootName = params.get('root') || 'base';
-if (!ROOTS.includes(rootName)) rootName = 'base';
+// ?root= selects the image; the selector is a convenience list, not a
+// whitelist, so any name matching a deployed <name>.img is honoured.
+let rootName = params.get('root') || ROOTS[0];
 const NET = params.get('net') === '1';   // ?net=1 -> wio0 NIC via the /relay WebSocket
 {
   const sel = document.getElementById('rootsel');
@@ -79,21 +80,44 @@ if (!JSPI) {
 // --- fetch kernel + root image + the staging constants -------------------
 // rootimg.h is the single source of truth for where the root image lives
 // in the kernel's linear memory (same file the node host parses).
-const [bytes, rootimg, hdr] = await Promise.all([
+// Prefer the raw smolBSD GPT disk (./<name>.img) and stage the FFS wedge
+// straight out of it at its GPT partition offset -- no dd'd
+// rootimg-<name>.bin, no duplicate file.  Mirrors ../run.mjs's
+// ffsStart()/staging.
+function ffsStart(b) {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let sig = '';
+  for (let i = 512; i < 520; i++) sig += String.fromCharCode(b[i]);
+  if (b.length < 1024 + 128 || sig !== 'EFI PART')
+    return 0;					// not a GPT disk: raw FFS blob
+  const entryOff = Number(dv.getBigUint64(512 + 72, true)) * 512;	// PartitionEntryLBA
+  if (entryOff + 40 > b.length)
+    return 0;
+  return Number(dv.getBigUint64(entryOff + 32, true)) * 512;	// entry 1 StartingLBA
+}
+async function fetchRoot(name) {
+  const img = await fetch(`./${name}.img`);
+  if (!img.ok) throw new Error(`root image '${name}': ./${name}.img: ` + img.status);
+  const disk = new Uint8Array(await img.arrayBuffer());
+  const off = ffsStart(disk);
+  return { root: disk.subarray(off), off };
+}
+const [bytes, root, hdr] = await Promise.all([
   fetch('./netbsd').then(r => { if (!r.ok) throw new Error('netbsd: ' + r.status); return r.arrayBuffer(); }),
-  fetch(`./rootimg-${rootName}.bin`).then(r => { if (!r.ok) throw new Error(`rootimg-${rootName}.bin: ` + r.status); return r.arrayBuffer(); }),
+  fetchRoot(rootName),
   fetch('./rootimg.h').then(r => r.text()),
 ]);
 const ROOT_BASE = parseInt(hdr.match(/#define\s+WASM_ROOTIMG_ADDR\s+0x([0-9a-f]+)u?/)[1], 16);
 const ROOT_SIZE = parseInt(hdr.match(/#define\s+WASM_ROOTIMG_SIZE\s+0x([0-9a-f]+)u?/)[1], 16);
+const rootimg = root.root;
 if (rootimg.byteLength > ROOT_SIZE) {
   say(`rootimg size ${rootimg.byteLength} > staged region ${ROOT_SIZE}`);
   throw new Error('rootimg size mismatch');
 }
 
-const memory = new WebAssembly.Memory({ initial: 16384, maximum: 16384 }); // 1 GB (root region ends at 896MB)
-new Uint8Array(memory.buffer, ROOT_BASE, rootimg.byteLength).set(new Uint8Array(rootimg));
-say(`staged ${rootimg.byteLength} byte root image at 0x${ROOT_BASE.toString(16)} (md0 region ${ROOT_SIZE})`);
+const memory = new WebAssembly.Memory({ initial: 32768, maximum: 32768 }); // 2 GB (root region [1.5GB,2GB))
+new Uint8Array(memory.buffer, ROOT_BASE, rootimg.byteLength).set(rootimg);
+say(`staged ${rootimg.byteLength} byte root image from 0x${root.off.toString(16)} at 0x${ROOT_BASE.toString(16)} (md0 region ${ROOT_SIZE})`);
 
 // --- paravirt network (wio0), off unless ?net=1 --------------------------
 // The browser cannot open raw TCP sockets, so the guest's raw IPv4 frames

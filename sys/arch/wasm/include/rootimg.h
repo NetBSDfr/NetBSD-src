@@ -50,7 +50,7 @@
  * reads fs_size blocks.  md0 is therefore 512MB for every image.
  */
 
-#define	WASM_ROOTIMG_ADDR	0x20000000u	/* 512MB into linear memory */
+#define	WASM_ROOTIMG_ADDR	0x60000000u	/* 1.5GB into linear memory (2GB map) */
 #define	WASM_ROOTIMG_SIZE	0x20000000u	/* 512MB staging region */
 
 /*
@@ -67,20 +67,25 @@
  *                                          stack grows down from
  *                                          USRSTACK = VM_MAXUSER_ADDRESS,
  *                                          see include/vmparam.h)
+ *   [USRSTACK, WASM_ROOTIMG_ADDR)          top-down user mmaps (ld.elf_so)
  *   [WASM_ROOTIMG_ADDR, +SIZE)       host-staged root image (never uvm)
  *
  * The arena is sized to hold many concurrent 32 MB i486 guest regions
- * (tmux: server + client + a shell per pane + commands).  At the old
- * 320 MB cap the ~213 MB kmem carve-out fit only a handful, so tmux's
- * fork returned ENOMEM; pushing the root image to 512 MB (it is 512 MB
- * and the linear memory is 1 GB) frees the 320-512 MB band for the
- * arena, ~298 MB kmem -- roughly 9 guest regions.  32 MB (was 20) so a
- * big-library binary like ssh fits: ~10 MB of libs (libcrypto alone is
- * 5.4 MB) plus libc's 4 MB 2 MB-aligned stack mmap exhausted the old
- * ~15 MB arena, dbopen("/etc/pwd.db") returned ENOMEM, getpwuid failed
- * and ssh exited 255 before parsing options.
+ * (tmux: server + client + a shell per pane + commands); kmem is 3/4 of
+ * it (pmap_bootstrap), so the arena size directly sets how many
+ * processes run at once.  History: at the old 320 MB cap the ~213 MB
+ * kmem fit only a handful of regions and tmux's fork returned ENOMEM;
+ * the first repartition pushed the root image to 512 MB in a 1 GB linear
+ * memory, freeing the 320-512 MB band (~298 MB kmem, ~9 regions).  This
+ * is the second repartition: the linear memory is now 2 GB, so the root
+ * image moves to 1.5 GB and the arena grows 448 MB -> 1472 MB (~1.1 GB
+ * kmem, ~34 regions).  The user bands keep their 1 GB sizes (56 MB stack
+ * + 8 MB top-down mmap) and simply relocate below the root image.  A
+ * single i486 region is 32 MB (was 20) so a big-library binary like ssh
+ * fits: ~10 MB of libs (libcrypto alone is 5.4 MB) plus libc's 4 MB
+ * 2 MB-aligned stack mmap.
  */
-#define	WASM_KERNEL_ARENA_END	0x1c000000u	/* 448MB */
-#define	WASM_USER_STACK_MAX	0x1f800000u	/* 504MB: USRSTACK top */
+#define	WASM_KERNEL_ARENA_END	0x5c000000u	/* 1472MB */
+#define	WASM_USER_STACK_MAX	0x5f800000u	/* 1528MB: USRSTACK top */
 
 #endif /* _WASM_ROOTIMG_H_ */
