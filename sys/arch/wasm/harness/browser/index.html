@@ -1,0 +1,340 @@
+<!doctype html>
+<!--
+  smolBSD/wasm browser harness.
+
+  A browser port of the node host (../run.mjs).  It instantiates the
+  wasm32 NetBSD kernel, stages a root image into linear memory, wires a
+  terminal to the kernel's console, and drives kernel_boot() through
+  JSPI (WebAssembly.promising / Suspending) so the kernel's blocking
+  syscalls suspend the wasm epoch instead of spinning.
+
+  Requires a JSPI-capable browser: Chrome/Edge 137+, Firefox 153+, or
+  Safari 27+.  Serve this directory over http:// (fetch of the .wasm
+  and root image needs a real origin, not file://).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>smolBSD/wasm</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
+<style>
+  html,body{margin:0;height:100%;background:#000}
+  body{display:flex;flex-direction:column}
+  #bar{font:12px monospace;color:#888;padding:4px 8px;flex:0 0 auto}
+  #bar select{font:12px monospace;background:#111;color:#ccc;border:1px solid #444}
+  #term{flex:1 1 auto;min-height:0}
+</style>
+</head>
+<body>
+<div id="bar">smolBSD/wasm &mdash; root image:
+  <select id="rootsel" title="choose root image"></select>
+  &nbsp; click the terminal and type. Ctrl-C interrupts a running command.
+</div>
+<div id="term"></div>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+<script type="module">
+const term = new Terminal({ convertEol: true, cursorBlink: true, fontSize: 14 });
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById('term'));
+fit.fit();
+term.focus();
+
+const say = (s) => term.write('\r\n[host] ' + s + '\r\n');
+
+// --- root image selector -------------------------------------------------
+// Pick which root image to boot by name (base, rescue, ...).  The choice
+// travels in the ?root= query param so a reload re-boots the same image and
+// the URL is shareable.  Each name maps to ./rootimg-<name>.bin (a symlink
+// in this dir to the image under ../).
+const ROOTS = ['base', 'rescue'];
+const params = new URLSearchParams(location.search);
+let rootName = params.get('root') || 'base';
+if (!ROOTS.includes(rootName)) rootName = 'base';
+const NET = params.get('net') === '1';   // ?net=1 -> wio0 NIC via the /relay WebSocket
+{
+  const sel = document.getElementById('rootsel');
+  for (const r of ROOTS) {
+    const o = document.createElement('option');
+    o.value = r; o.textContent = r;
+    if (r === rootName) o.selected = true;
+    sel.appendChild(o);
+  }
+  sel.onchange = () => {
+    const p = new URLSearchParams(location.search);
+    p.set('root', sel.value);
+    location.search = p.toString();   // reload and boot the chosen image
+  };
+}
+
+// --- JSPI gate -----------------------------------------------------------
+const JSPI = typeof WebAssembly.Suspending === 'function'
+  && typeof WebAssembly.promising === 'function';
+if (!JSPI) {
+  say('this browser has no JSPI (WebAssembly.promising). Use Chrome/Edge 137+, Firefox 153+, or Safari 27+.');
+  throw new Error('JSPI unavailable');
+}
+
+// --- fetch kernel + root image + the staging constants -------------------
+// rootimg.h is the single source of truth for where the root image lives
+// in the kernel's linear memory (same file the node host parses).
+const [bytes, rootimg, hdr] = await Promise.all([
+  fetch('./netbsd').then(r => { if (!r.ok) throw new Error('netbsd: ' + r.status); return r.arrayBuffer(); }),
+  fetch(`./rootimg-${rootName}.bin`).then(r => { if (!r.ok) throw new Error(`rootimg-${rootName}.bin: ` + r.status); return r.arrayBuffer(); }),
+  fetch('./rootimg.h').then(r => r.text()),
+]);
+const ROOT_BASE = parseInt(hdr.match(/#define\s+WASM_ROOTIMG_ADDR\s+0x([0-9a-f]+)u?/)[1], 16);
+const ROOT_SIZE = parseInt(hdr.match(/#define\s+WASM_ROOTIMG_SIZE\s+0x([0-9a-f]+)u?/)[1], 16);
+if (rootimg.byteLength > ROOT_SIZE) {
+  say(`rootimg size ${rootimg.byteLength} > staged region ${ROOT_SIZE}`);
+  throw new Error('rootimg size mismatch');
+}
+
+const memory = new WebAssembly.Memory({ initial: 16384, maximum: 16384 }); // 1 GB (root region ends at 896MB)
+new Uint8Array(memory.buffer, ROOT_BASE, rootimg.byteLength).set(new Uint8Array(rootimg));
+say(`staged ${rootimg.byteLength} byte root image at 0x${ROOT_BASE.toString(16)} (md0 region ${ROOT_SIZE})`);
+
+// --- paravirt network (wio0), off unless ?net=1 --------------------------
+// The browser cannot open raw TCP sockets, so the guest's raw IPv4 frames
+// (wio0 -> net_tx) are shuttled over a WebSocket to serve.mjs's /relay, which
+// terminates TCP against a real socket and answers ICMP echo inline.  Reply
+// frames come back and are dropped into the guest's inbound ring, drained at
+// its next syscall entry.  Mirrors ../run.mjs's net bridge.
+const net = { ring: null, addr: 0, len: 0 };
+const netU32 = (o) => net.ring[o] | (net.ring[o+1]<<8) | (net.ring[o+2]<<16) | (net.ring[o+3]<<24);
+const netSetU32 = (o, v) => { net.ring[o]=v&255; net.ring[o+1]=(v>>>8)&255; net.ring[o+2]=(v>>>16)&255; net.ring[o+3]=(v>>>24)&255; };
+function netRxAppend(bytes) {
+  if (!net.ring) return;
+  const DATA = net.len - 8, MASK = DATA - 1;
+  const head = netU32(4), tail = netU32(0);
+  const need = 4 + bytes.length;
+  if (DATA - (head - tail) < need) return;		// ring full: drop
+  const loff = 8 + (head & MASK);
+  netSetU32(loff, bytes.length);
+  for (let i = 0; i < bytes.length; i++) net.ring[8 + ((head + 4 + i) & MASK)] = bytes[i];
+  netSetU32(4, (head + need) >>> 0);
+  // Inbound frames can make a blocked child runnable (wio_rx_pending), but
+  // the pump only re-checks while cycling: if it stopped (no runnable
+  // child), the frame would sit here until stdin or a timer restarts it.
+  schedulePump();
+}
+let netWs = null;
+if (NET) {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const rp = params.get('relay');
+  const mkURL = (v) => /^wss?:/i.test(v) ? v : `${scheme}://${v.replace(/\/+$/, '')}/relay`;
+  // ?relay= wins.  Otherwise try same-origin, then fall back to :8000 — the
+  // usual split where a web server serves the page (:80) and serve.mjs
+  // carries the relay (:8000).  So plain ?net=1 works across that split.
+  const primary = rp ? mkURL(rp) : `${scheme}://${location.host}/relay`;
+  const fallback = (!rp && location.port !== '8000')
+    ? `${scheme}://${location.hostname}:8000/relay` : null;
+  const connect = (url, fb) => {
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    let settled = false;		// a failed WS fires onerror AND onclose
+    ws.onopen = () => { netWs = ws; say('net: relay connected ' + url); };
+    ws.onmessage = (e) => netRxAppend(new Uint8Array(e.data));
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      if (fb) { say('net: ' + url + ' down, trying ' + fb); connect(fb, null); }
+      else if (netWs === ws) { netWs = null; say('net: relay closed ' + url); }
+    };
+    ws.onclose = ws.onerror = fail;
+  };
+  connect(primary, fallback);
+}
+
+// --- host imports (mirror ../run.mjs) ------------------------------------
+let instance = null;
+let halted = false;
+const sleepers = [];
+const userMods = new Map();
+const jitMods = new Map();
+let jitNext = 1;
+
+const _hostFns = {
+  console_write: (c) => term.write(String.fromCharCode(c >>> 0)),
+  exit: () => { halted = true; say('kernel requested exit'); },
+  now: () => BigInt(Math.round(performance.now() * 1000)), // microseconds (i64)
+  pcgtrace: () => {},
+  net_enabled: () => (NET ? 1 : 0),
+  net_tx: (ptr, len) => {
+    if (NET && netWs && netWs.readyState === 1)
+      netWs.send(new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice());
+  },
+  bt: () => { say('backtrace at panic site:'); say(new Error('bt').stack); },
+  load_module: (ptr, len) => {
+    try {
+      const mbytes = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice();
+      const mi = new WebAssembly.Instance(new WebAssembly.Module(mbytes), {
+        env: { memory, svc: instance.exports.wasm_user_svc },
+      });
+      if (typeof mi.exports._start !== 'function') return -1;
+      const table = instance.exports.__indirect_function_table;
+      const slot = table.length;
+      table.grow(1);
+      table.set(slot, mi.exports._start);
+      userMods.set(slot, mi);
+      return slot;
+    } catch (e) { say('load_module: ' + e.message); return -1; }
+  },
+  unload_module: (h) => {
+    try { instance.exports.__indirect_function_table.set(h >>> 0, null); } catch (e) {}
+    userMods.delete(h);
+  },
+  jit_compile: (ptr, len) => {
+    try {
+      const mb = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice();
+      const inst = new WebAssembly.Instance(new WebAssembly.Module(mb), { env: { memory } });
+      const fns = Object.values(inst.exports).filter(v => typeof v === 'function');
+      const h = jitNext++;
+      jitMods.set(h, fns);
+      return h;
+    } catch (e) { say('jit_compile: ' + e.message); return -1; }
+  },
+  jit_call: (h, fnidx, arg) => {
+    const fns = jitMods.get(h >>> 0);
+    if (!fns || !fns[fnidx >>> 0]) return -1;
+    return fns[fnidx >>> 0](arg >>> 0) | 0;
+  },
+};
+
+// Round-robin child scheduler (concurrency mode).  Children block by
+// returning from their slice (WASM_BLOCK), so the host runs any runnable
+// child in turn; only init (boot) suspends the epoch via JSPI.  Mirrors
+// ../run.mjs.
+const WAIT_INPUT = 0, WAIT_CHILD = 1;
+let runChild = null;
+let bootResume = null;	// resolver for the suspended boot() (init) epoch
+let bootResumeReason = -1;	// why init suspended: WAIT_INPUT or WAIT_CHILD
+let pumping = false;
+let pumpTimer = null;
+let pumpDelay = 0;	// adaptive backoff (ms) while children are idle-blocked
+
+function schedulePump() {
+  if (pumpTimer == null && runChild)
+    pumpTimer = setTimeout(() => { pumpTimer = null; pump(); }, pumpDelay);
+}
+async function pump() {
+  if (pumping || !runChild || bootResume == null || halted)
+    return;
+  pumping = true;
+  // Drive virtual time and the callout wheel even when no child runs a
+  // syscall: TCP retransmit / delayed-ACK / ARP timers must fire while
+  // every LWP is blocked, or a lost segment hangs the connection forever
+  // (ssh stalled at SSH2_MSG_KEX_ECDH_REPLY: guest withheld its delayed
+  // ACK, server stopped sending, neither side's timers ever ran).
+  if (JSPI && instance.exports.wasm_timer_poll)
+    instance.exports.wasm_timer_poll();
+  let childExited = false, progress = false, slices = 0;
+  const max = instance.exports.wasm_child_max();
+  try {
+    let pass = true;
+    while (pass && !halted && slices < 5000) {
+      pass = false;
+      for (let idx = 0; idx < max; idx++) {
+        if (!instance.exports.wasm_child_runnable(idx))
+          continue;
+        const before = instance.exports.wasm_child_steps(idx);
+        await runChild(idx);
+        slices++;
+        if (instance.exports.wasm_child_exited(idx)) {
+          childExited = true; pass = true; continue;
+        }
+        if (instance.exports.wasm_child_steps(idx) - before > 100) {
+          progress = true; pass = true;
+        }
+      }
+    }
+  } finally {
+    pumping = false;
+  }
+  if (halted)
+    return;
+  if (childExited && bootResume && bootResumeReason === WAIT_CHILD) {	// let init's wait4 reap the child
+    const r = bootResume; bootResume = null; bootResumeReason = -1; pumpDelay = 0; r();
+    return;
+  }
+  let blocked = false;
+  for (let idx = 0; idx < max; idx++)
+    if (instance.exports.wasm_child_runnable(idx)) { blocked = true; break; }
+  if (blocked) {
+    // Data flowing: keep tight.  Idle (no progress): back off to 16ms so a
+    // blocked event loop (e.g. a tmux server) does not burn the CPU.
+    pumpDelay = progress ? 0 : Math.min(pumpDelay ? pumpDelay * 2 : 1, 16);
+    schedulePump();
+  } else {
+    // No runnable child: keep the pump alive (backoff to 16ms) so the
+    // timer poll above keeps advancing the callout wheel while every
+    // LWP is blocked.  Stopping here froze TCP retransmit on an open
+    // connection; the cost is a few cheap host wakeups per second.
+    pumpDelay = Math.min(pumpDelay ? pumpDelay * 2 : 1, 16);
+    schedulePump();
+  }
+}
+const waitImpl = (reason) => {
+  // Only init reaches here in concurrency mode (children block via
+  // WASM_BLOCK).  An input wait may short-circuit on queued console bytes.
+  if (reason === WAIT_INPUT && instance.exports.wasm_console_has_input())
+    return undefined;
+  schedulePump();	// run pending/blocked children while init is suspended
+  return new Promise((res) => { bootResume = res; bootResumeReason = reason; });
+};
+
+const importObject = {
+  env: { memory },
+  host: Object.assign({}, _hostFns, {
+    wait: new WebAssembly.Suspending(waitImpl),
+    sleep: new WebAssembly.Suspending((usec) =>
+      new Promise((res) => { sleepers.push(res); setTimeout(res, usec / 1000); })),
+  }),
+};
+
+const { instance: inst } = await WebAssembly.instantiate(bytes, importObject);
+instance = inst;
+instance.exports.wasm_set_jspi(1);
+if (NET) {
+  net.addr = instance.exports.wasm_net_rxbuf() >>> 0;
+  net.len = instance.exports.wasm_net_rxbuflen() >>> 0;
+  net.ring = new Uint8Array(memory.buffer, net.addr, net.len);
+  say(`net: wio0 ring at 0x${net.addr.toString(16)} len ${net.len}`);
+}
+runChild = WebAssembly.promising(instance.exports.wasm_run_child);
+instance.exports.wasm_set_concurrency(1);
+
+// Push the current terminal size to the kernel (so ls/ps wrap at the real
+// width) and keep it in sync on window resize.  The epoch model has no
+// SIGWINCH, so a resize only affects commands started after it.
+const pushSize = () => instance.exports.wasm_console_set_winsize(term.cols, term.rows);
+const doFit = () => { fit.fit(); pushSize(); };
+pushSize();
+window.addEventListener('resize', doFit);
+
+// --- keyboard -> console input -------------------------------------------
+term.onData((s) => {
+  if (halted) return;
+  let intr = false;
+  for (const b of new TextEncoder().encode(s)) {
+    if (b === 0x03) intr = true; // Ctrl-C also wakes a sleeping child
+    instance.exports.wasm_console_input(b);
+  }
+  if (bootResume && bootResumeReason === WAIT_INPUT) { const r = bootResume; bootResume = null; bootResumeReason = -1; r(); }
+  if (intr) { const ws = sleepers.splice(0); for (const r of ws) r(); }
+  pumpDelay = 0;		// input: reset backoff, poll children promptly
+  schedulePump();
+});
+
+// --- boot ----------------------------------------------------------------
+const boot = WebAssembly.promising(instance.exports.kernel_boot);
+try {
+  await boot();
+  say('kernel_boot() returned (unexpected)');
+} catch (e) {
+  say('trap: ' + e.constructor.name + ' ' + e.message);
+}
+</script>
+</body>
+</html>

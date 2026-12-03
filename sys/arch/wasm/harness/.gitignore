@@ -1,0 +1,8 @@
+# Deployment artifacts (built kernel + root images) and scratch logs
+netbsd
+netbsd3
+rootimg*.bin
+*.log
+*.bak
+*.bak-*
+*.refactor-era
