@@ -1193,20 +1193,25 @@ void
 wasm_dump_children(void)
 {
 	struct wasm_child *c;
-	int i;
+	int i, nreg = 0, nexit = 0;
 
 	printf("=== child table ===\n");
 	for (i = 0; i < WASM_CHILD_MAX; i++) {
 		c = &wasm_children[i];
 		if (c->c_proc == NULL)
 			continue;
+		if (c->c_i486 != NULL)
+			nreg++;
+		if (c->c_exited)
+			nexit++;
 		printf("  idx %d pid %d ppid %d started %d running %d "
 		    "block %d exited %d forked %d\n", i,
 		    (int)c->c_proc->p_pid, (int)c->c_parent,
 		    c->c_started, c->c_running, c->c_block, c->c_exited,
 		    c->c_forked);
 	}
-	printf("  current_child %d\n", wasm_current_child);
+	printf("  current_child %d regions=%d exited_unreaped=%d\n",
+	    wasm_current_child, nreg, nexit);
 }
 
 /*
