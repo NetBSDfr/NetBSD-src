@@ -451,21 +451,79 @@ i486_set_pcomm(const char *path)
 }
 
 /*
+ * Duplicate a string into a 256-byte kernel allocation, matching the
+ * kmem_free size used for execve argv/envp strings.
+ */
+static char *
+i486_kstrdup(const char *s)
+{
+	char *k = kmem_alloc(256, KM_SLEEP);
+
+	strlcpy(k, s, 256);
+	return k;
+}
+
+/*
+ * Parse a "#! interpreter [arg]" shebang line.  Returns 0 on success.
+ * Everything after the interpreter name is passed as ONE argument
+ * (historical semantics, same as the kernel's exec_script.c); iarg is
+ * empty when the line carries none.
+ */
+static int
+i486_parse_shebang(const char *buf, size_t size, char *interp, size_t ilen,
+    char *iarg, size_t alen)
+{
+	const char *end = buf + (size < 256 ? size : 256);
+	const char *cp, *s, *e;
+	size_t n;
+
+	if (size < 2 || memcmp(buf, "#!", 2) != 0)
+		return ENOEXEC;
+	for (cp = buf + 2; cp < end && *cp != '\n'; cp++)
+		;
+	if (cp >= end)
+		return ENOEXEC;		/* unterminated: let the shell try */
+	for (s = buf + 2; s < cp && (*s == ' ' || *s == '\t'); s++)
+		;
+	for (e = s; e < cp && *e != ' ' && *e != '\t'; e++)
+		;
+	n = (size_t)(e - s);
+	if (n == 0 || n >= ilen)
+		return ENOEXEC;
+	memcpy(interp, s, n);
+	interp[n] = '\0';
+	for (s = e; s < cp && (*s == ' ' || *s == '\t'); s++)
+		;
+	n = (size_t)(cp - s);
+	if (n >= alen)
+		n = alen - 1;
+	memcpy(iarg, s, n);
+	iarg[n] = '\0';
+	return 0;
+}
+
+/*
  * execve: reload this task in place from the named binary.  argv and
  * envp are guest pointer arrays; strings are copied out before the
  * old image is replaced.  Returns 0 (guest continues as the new
  * program) or a negative errno (guest continues unchanged).
+ *
+ * "#!" scripts: guest execve never goes through the kernel's
+ * execve1()/execsw loop (where exec_script.c would handle them), so
+ * expand the shebang here: the interpreter replaces the script and the
+ * script path is spliced into argv behind it, exactly as exec_script.c
+ * does.  The interpreter may itself be a script; bounded to 4 rounds.
  */
 static int
 i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 {
 	struct i486_vm *vm = &t->vm;
 	char *kargv[I486_ARGC_MAX + 1], *kenvp[I486_ENVC_MAX + 1];
-	char path[256];
-	void *buf;
-	size_t size;
+	char path[256], interp[256], iarg[256];
+	void *buf = NULL;
+	size_t size = 0;
 	uint32_t p;
-	int i, n, error;
+	int i, m, n, argc, error;
 
 	if (!i486_str(vm, a[0], path, sizeof(path)))
 		return -ENAMETOOLONG;
@@ -481,6 +539,7 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 		}
 	}
 	kargv[n] = NULL;
+	argc = n;
 	n = 0;
 	if (a[2] != 0) {
 		for (; n < I486_ENVC_MAX; n++) {
@@ -494,12 +553,56 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 	kenvp[n] = NULL;
 
 	error = wasm_read_file(path, &buf, &size);
-	if (error != 0)
-		return -error;
+	if (error != 0) {
+		error = -error;
+		goto out;
+	}
+
+	for (n = 0; n < 4; n++) {
+		char *nargv[I486_ARGC_MAX + 1];
+		void *nbuf;
+		size_t nsize;
+
+		if (size < 2 || memcmp(buf, "#!", 2) != 0)
+			break;
+		if (i486_parse_shebang(buf, size, interp, sizeof(interp),
+		    iarg, sizeof(iarg)) != 0) {
+			error = -ENOEXEC;
+			goto out;
+		}
+		m = 0;
+		nargv[m++] = i486_kstrdup(interp);
+		if (iarg[0] != '\0' && m < I486_ARGC_MAX)
+			nargv[m++] = i486_kstrdup(iarg);
+		if (m < I486_ARGC_MAX)
+			nargv[m++] = i486_kstrdup(path);
+		for (i = 1; i < argc && m < I486_ARGC_MAX; i++)
+			nargv[m++] = i486_kstrdup(kargv[i]);
+		nargv[m] = NULL;
+		error = wasm_read_file(interp, &nbuf, &nsize);
+		if (error != 0) {
+			for (i = 0; i < m; i++)
+				kmem_free(nargv[i], 256);
+			error = -error;
+			goto out;
+		}
+		for (i = 0; kargv[i] != NULL; i++)
+			kmem_free(kargv[i], 256);
+		for (i = 0; i <= m; i++)
+			kargv[i] = nargv[i];
+		argc = m;
+		kmem_free(buf, size);
+		buf = nbuf;
+		size = nsize;
+		strlcpy(path, interp, sizeof(path));
+	}
+
 	error = wasm_i486_reload(t, buf, size, kargv, kenvp, path);
 	if (error == 0)
 		i486_set_pcomm(path);
-	kmem_free(buf, size);
+out:
+	if (buf != NULL)
+		kmem_free(buf, size);
 	for (i = 0; kargv[i] != NULL; i++)
 		kmem_free(kargv[i], 256);
 	for (i = 0; kenvp[i] != NULL; i++)
