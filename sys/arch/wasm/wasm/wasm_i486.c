@@ -95,6 +95,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/namei.h>
 #include <sys/mount.h>
 #include <sys/conf.h>
+#include <sys/rnd.h>
 #include <fs/ptyfs/ptyfs.h>
 #include <sys/stat.h>
 #include <sys/vfs_syscalls.h>
@@ -2203,6 +2204,47 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 		    cn_tab->cn_dev, UIO_SYSSPACE);
 		if (e2 != 0)
 			printf("i486: mknod /dev/tty failed: %d\n", e2);
+
+		/*
+		 * The standard null/zero/random/urandom nodes.  The image
+		 * ships no device nodes and basicrc only makes /dev/fd and
+		 * the ttyVI ports, so a service whose rc redirects to
+		 * /dev/null (every `>/dev/null 2>&1') or whose daemons seed
+		 * entropy dies with ENOENT.  null/zero are minors of the mem
+		 * cdevsw (the major zerodev already carries); random/urandom
+		 * are the rnd cdevsw minors.
+		 */
+		e2 = do_sys_mknod(l, "/dev/null", S_IFCHR | 0666,
+		    makedev(major(zerodev), DEV_NULL), UIO_SYSSPACE);
+		if (e2 != 0)
+			printf("i486: mknod /dev/null failed: %d\n", e2);
+		e2 = do_sys_mknod(l, "/dev/zero", S_IFCHR | 0666,
+		    zerodev, UIO_SYSSPACE);
+		if (e2 != 0)
+			printf("i486: mknod /dev/zero failed: %d\n", e2);
+		{
+			extern const struct cdevsw rnd_cdevsw;
+			int rndmaj = cdevsw_lookup_major(&rnd_cdevsw);
+
+			/*
+			 * Only /dev/urandom (non-blocking).  /dev/random
+			 * (minor 0) blocks until the entropy pool is seeded,
+			 * and the wasm port has no entropy source -- the boot
+			 * banner even warns "system needs entropy" -- so any
+			 * reader would hang forever.  Userspace that wants
+			 * randomness uses /dev/urandom or getentropy(2).
+			 */
+			if (rndmaj >= 0) {
+				e2 = do_sys_mknod(l, "/dev/urandom",
+				    S_IFCHR | 0666,
+				    makedev(rndmaj, RND_DEV_URANDOM),
+				    UIO_SYSSPACE);
+				if (e2 != 0)
+					printf("i486: mknod /dev/urandom "
+					    "failed: %d\n", e2);
+			} else
+				printf("i486: no rnd major for /dev/urandom\n");
+		}
 
 		/*
 		 * Unix98 ptys for tmux (and posix_openpt/grantpt/unlockpt):

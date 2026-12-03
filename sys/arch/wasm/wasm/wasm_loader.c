@@ -1711,6 +1711,52 @@ wasm_user_svc(int nr, int argp)
 	case SYS_fchown:
 		error = sys_fchown(l, (const struct sys_fchown_args *)uap, &rv);
 		break;
+	case SYS_chmod:
+		error = sys_chmod(l, (const struct sys_chmod_args *)uap, &rv);
+		break;
+	case SYS_mknodat:
+		/* NetBSD 11 has no SYS_mknod: libc mknod(2) routes to
+		 * mknodat(AT_FDCWD,...).  basicrc's MAKEDEV needs it to
+		 * create /dev nodes. */
+		error = sys_mknodat(l, (const struct sys_mknodat_args *)uap,
+		    &rv);
+		break;
+	case SYS___dup3100:
+		/* NetBSD 11 libc dup2(2) is __dup3(fd, fd2, 0), not the
+		 * legacy SYS_dup2 above -- MAKEDEV's `exec 3>&1` dies
+		 * without it, so /dev never populates. */
+		error = sys___dup3100(l, (const struct sys___dup3100_args *)uap,
+		    &rv);
+		break;
+	case SYS___setitimer50:
+		error = sys___setitimer50(l,
+		    (const struct sys___setitimer50_args *)uap, &rv);
+		break;
+	case SYS___mknod50: {
+		/* pax (MAKEDEV's /dev extractor) uses the legacy __mknod50,
+		 * not mknodat, to create the device nodes.  COMPAT_50 is not
+		 * built into the wasm kernel, so translate to mknodat here. */
+		const struct compat_50_sys_mknod_args *ma = uap;
+		struct sys_mknodat_args na;
+
+		SCARG(&na, fd) = AT_FDCWD;
+		SCARG(&na, path) = SCARG(ma, path);
+		SCARG(&na, mode) = SCARG(ma, mode);
+		SCARG(&na, PAD) = 0;
+		SCARG(&na, dev) = SCARG(ma, dev);
+		error = sys_mknodat(l, &na, &rv);
+		break;
+	}
+	case SYS_lchmod:
+		error = sys_lchmod(l, (const struct sys_lchmod_args *)uap, &rv);
+		break;
+	case SYS_lchown:
+		error = sys_lchown(l, (const struct sys_lchown_args *)uap, &rv);
+		break;
+	case SYS___lutimes50:
+		error = sys___lutimes50(l,
+		    (const struct sys___lutimes50_args *)uap, &rv);
+		break;
 	case SYS_fpathconf:
 		error = sys_fpathconf(l,
 		    (const struct sys_fpathconf_args *)uap, &rv);

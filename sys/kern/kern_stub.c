@@ -71,6 +71,7 @@ __KERNEL_RCSID(0, "$NetBSD: kern_stub.c,v 1.50 2020/08/01 02:04:55 riastradh Exp
 #endif
 
 #include <sys/param.h>
+#include <sys/conf.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/fstypes.h>
@@ -303,6 +304,20 @@ nullop(void *v)
 
 	return (0);
 }
+
+#ifdef __WASM
+/*
+ * Exact-signature no-op for cdevsw d_open/d_close.  nullop(void *) has the
+ * wrong wasm call_indirect signature for the 4-arg dev_open_t/dev_close_t,
+ * so nullopen/nullclose resolve here on wasm (see conf.h).
+ */
+int
+devnull_open_close(dev_t dev, int flag, int mode, struct lwp *l)
+{
+
+	return (0);
+}
+#endif
 
 /*
  * Generic null operation, always returns null.

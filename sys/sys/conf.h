@@ -170,8 +170,19 @@ paddr_t	nommap(dev_t, off_t, int);
 #define	nokqfilter	seltrue_kqfilter
 #define	nodiscard	((dev_discard_t *)devenodev)
 
+#ifdef __WASM
+	/*
+	 * devnullop is nullop(void *): calling it through the 4-arg
+	 * dev_open_t/dev_close_t signature traps in wasm (call_indirect
+	 * validates signatures strictly).  Use an exact-signature no-op.
+	 */
+int	devnull_open_close(dev_t, int, int, struct lwp *);
+#define	nullopen	((dev_open_t *)devnull_open_close)
+#define	nullclose	((dev_close_t *)devnull_open_close)
+#else
 #define	nullopen	((dev_open_t *)devnullop)
 #define	nullclose	((dev_close_t *)devnullop)
+#endif
 #define	nullread	((dev_read_t *)devnullop)
 #define	nullwrite	((dev_write_t *)devnullop)
 #define	nullioctl	((dev_ioctl_t *)devnullop)
