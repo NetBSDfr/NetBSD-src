@@ -35,6 +35,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/device.h>
+#include <sys/kernel.h>
 #include <sys/timetc.h>
 #include <sys/sched.h>
 
@@ -104,12 +105,14 @@ wasm_clock_tick(void)
 {
 	static uint64_t last;	/* host now() accounted for so far */
 	static uint64_t pstats_at;	/* vcnt at last sched_pstats() */
+	static uint64_t ticks_at;	/* vcnt at last hardclock_advance */
 	uint64_t now = wasm_host_now();
 	uint64_t gap;
 
 	if (last == 0) {
 		last = now;
 		pstats_at = now;
+		ticks_at = wasm_vcnt;	/* vcnt, not host now (see below) */
 		return;
 	}
 	gap = now - last;
@@ -119,6 +122,21 @@ wasm_clock_tick(void)
 		gap -= step;
 		last += step;
 		tc_ticktock();
+	}
+
+	/*
+	 * Advance the tick counter with virtual time.  There is no
+	 * hardclock, so without this getticks() sits at 0 forever and
+	 * cpu_count_sync(poll=true) -- which throttles itself to one
+	 * sync per tick -- freezes every cpu_count() aggregate at its
+	 * boot value: uvm_availmem() then reports stale free-page
+	 * counts, driving the pagedaemon and uvm_wait into incoherent
+	 * behavior under memory pressure.
+	 */
+	if (wasm_vcnt - ticks_at >= 1000000 / hz) {
+		uint64_t n = (wasm_vcnt - ticks_at) / (1000000 / hz);
+		ticks_at += n * (1000000 / hz);
+		hardclock_advance(n);
 	}
 
 	/*

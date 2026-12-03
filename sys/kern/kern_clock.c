@@ -223,6 +223,21 @@ getticks(void)
 }
 
 /*
+ * hardclock_advance: move the tick counter without running any of the
+ * per-tick work (scheduler clock, callout wheel, timehands).  For
+ * clockless ports that still need getticks() to progress: several MI
+ * consumers poll it for staleness (cpu_count_sync's poll throttle in
+ * particular) and wedge if it never moves.
+ */
+void
+hardclock_advance(int n)
+{
+
+	atomic_store_relaxed(&hardclock_ticks,
+	    atomic_load_relaxed(&hardclock_ticks) + n);
+}
+
+/*
  * Initialize clock frequencies and start both clocks running.
  */
 void

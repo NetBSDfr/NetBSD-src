@@ -67,6 +67,7 @@ extern int psratio;		/* ratio: prof / stat */
 /* Accessors. */
 
 int getticks(void);
+void hardclock_advance(int);
 
 #define PROFSRC_CLOCK	0
 
