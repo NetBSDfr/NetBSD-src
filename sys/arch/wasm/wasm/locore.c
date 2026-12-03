@@ -38,6 +38,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/systm.h>
 #include <sys/lwp.h>
 #include <sys/proc.h>
+#include <sys/mount.h>
+#include <sys/vfs_syscalls.h>
 
 #include <uvm/uvm.h>
 #include <uvm/uvm_physseg.h>
@@ -72,6 +74,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
  */
 
 void	kernel_boot(void);	/* exported host entry point */
+void	wasm_root_mount_rw(void);	/* init_main.c, WASM_ROOT_WRITABLE */
 
 #ifdef BOOT_DURATION
 /*
@@ -224,4 +227,45 @@ kernel_boot(void)
 #endif
 	lwp0_bootstrap();
 	main();
+}
+
+/*
+ * wasm_root_mount_rw: upgrade the read-only root mount to read-write.
+ *
+ * vfs_mountroot() mounts root MNT_RDONLY; on real systems /etc/rc
+ * (smolBSD's basicrc: "mount -u -o rw /dev/md0a /") remounts it rw.
+ * That is impossible from this guest: /dev has no md nodes, and the
+ * i486 guest's statvfs layout does not match this wasm32 kernel, so
+ * mount(8) cannot read the mount table at all.  Call do_sys_mount()
+ * with MNT_UPDATE directly -- the same path mount -u takes.  The
+ * kernel-internal path and NULL fspec are safe here: copyin is a
+ * plain memcpy on this port, and set_statvfs_info() skips NULL
+ * fspec, leaving ffs_mount on the already-mounted um_devvp.
+ */
+void
+wasm_root_mount_rw(void)
+{
+	struct { char *fspec; } ua;	/* struct ufs_args (first member) */
+	register_t rv;
+	int error;
+
+	memset(&ua, 0, sizeof(ua));
+	error = do_sys_mount(curlwp, NULL, UIO_SYSSPACE, "/",
+	    MNT_UPDATE | MNT_SYNCHRONOUS, &ua, UIO_SYSSPACE, sizeof(ua),
+	    &rv);
+	if (error != 0) {
+		printf("wasm: root rw remount failed: %d\n", error);
+		return;
+	}
+	printf("root mounted read-write\n");
+
+	/*
+	 * sshd(8) exits without its privilege-separation chroot and the
+	 * stock image ships no /var/empty (its rc could not create it on
+	 * the read-only root either).  Now that root is rw, make it.
+	 */
+	(void)do_sys_mkdir("/var", 0755, UIO_SYSSPACE);
+	error = do_sys_mkdir("/var/empty", 0755, UIO_SYSSPACE);
+	if (error != 0 && error != EEXIST)
+		printf("wasm: /var/empty mkdir failed: %d\n", error);
 }

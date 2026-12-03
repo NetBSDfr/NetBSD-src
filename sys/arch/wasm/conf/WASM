@@ -48,6 +48,7 @@ pseudo-device	wio
 # boundary to keep loopback traffic flowing.
 #
 options		WASM_EPOCH_NETISR
+options		WASM_ROOT_WRITABLE
 
 file-system	FFS
 file-system	TMPFS

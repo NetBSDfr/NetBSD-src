@@ -694,6 +694,20 @@ main(void)
 	} while (error != 0);
 	mountroothook_destroy();
 
+#ifdef WASM_ROOT_WRITABLE
+	/*
+	 * wasm: the root is a host-staged md(4) image in RAM, and the
+	 * i486 guest's mount(8) cannot issue the rw remount smolBSD's
+	 * /etc/rc performs (no /dev nodes, statvfs ABI skew).  Do the
+	 * equivalent MNT_UPDATE now so /etc and /var are writable
+	 * (ssh host keys, pidfiles).
+	 */
+	if ((boothowto & RB_RDONLY) == 0) {
+		void wasm_root_mount_rw(void);
+		wasm_root_mount_rw();
+	}
+#endif
+
 	configure3();
 
 	/*
