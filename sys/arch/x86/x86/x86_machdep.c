@@ -985,15 +985,23 @@ x86_load_region(uint64_t seg_start, uint64_t seg_end)
  * __kernel_end up to eblob.  Nothing else consumes eblob on amd64, so
  * without this carve-out the VM system internalizes those pages as
  * free and the payload gets overwritten before md(4) reads it.
+ *
+ * Apply it on amd64 only: with it active, i386 PVH guests spin
+ * forever inside init_x86_clusters() when the guest is given 1GB or
+ * more of RAM (QEMU -m >= 1024; -m 1023 boots).  i386 has no
+ * in-tree PVH initrd consumer, so leaving the cluster whole is safe
+ * there.
  */
 static void
 x86_add_xen_ram_cluster(uint64_t start, uint64_t end)
 {
+	uint64_t emit = start;
+
+#ifdef __x86_64__
 	extern char *eblob;	/* VA, set by start_pvh on PVH boot */
 	extern char __kernel_end;
 	const uint64_t ms = round_page((paddr_t)&__kernel_end - KERNBASE);
 	const uint64_t me = (uint64_t)(uintptr_t)eblob - KERNBASE;
-	uint64_t emit = start;
 
 	if (me > ms && me > start && ms < end) {
 		if (ms > emit)
@@ -1001,6 +1009,7 @@ x86_add_xen_ram_cluster(uint64_t start, uint64_t end)
 		if (me > emit)
 			emit = MIN(me, end);
 	}
+#endif
 	if (emit < end)
 		x86_add_cluster(emit, end, BIM_Memory);
 }
