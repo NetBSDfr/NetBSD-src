@@ -120,6 +120,7 @@ static unsigned int uvm_pagedaemon_waiters;
 static kmutex_t uvmpd_lock __cacheline_aligned;
 static kcondvar_t uvmpd_pool_drain_cv;
 static bool uvmpd_pool_drain_run = false;
+static bool uvmpd_initialized = false;	/* smolBSD/wasm: one-time init */
 
 /*
  * XXX hack to avoid hangs when large processes fork.
@@ -251,13 +252,27 @@ uvm_pageout(void *arg)
 
 	UVMHIST_LOG(pdhist,"<starting uvm pagedaemon>", 0, 0, 0, 0);
 
-	mutex_init(&uvmpd_lock, MUTEX_DEFAULT, IPL_VM);
-	cv_init(&uvmpd_pool_drain_cv, "pooldrain");
+	/*
+	 * smolBSD/wasm: the epoch scheduler cannot resume a kernel LWP
+	 * mid-call-chain; a daemon that blocks and is rescheduled
+	 * re-enters its entry function at the top (see lwp_csw.c).
+	 * uvm_pageout's loop is restart-safe, but the one-time init
+	 * below is not: re-running kthread_create("pooldrain") on every
+	 * wake leaks an LWP and, under memory pressure, blocks the
+	 * pagedaemon in uvm_wait waiting for itself (deadlock).
+	 * Guard it so a restart falls straight back into the loop.
+	 */
+	if (!uvmpd_initialized) {
+		uvmpd_initialized = true;
 
-	/* Create the pool drainer kernel thread. */
-	if (kthread_create(PRI_VM, KTHREAD_MPSAFE, NULL,
-	    uvmpd_pool_drain_thread, NULL, NULL, "pooldrain"))
-		panic("fork pooldrain");
+		mutex_init(&uvmpd_lock, MUTEX_DEFAULT, IPL_VM);
+		cv_init(&uvmpd_pool_drain_cv, "pooldrain");
+
+		/* Create the pool drainer kernel thread. */
+		if (kthread_create(PRI_VM, KTHREAD_MPSAFE, NULL,
+		    uvmpd_pool_drain_thread, NULL, NULL, "pooldrain"))
+			panic("fork pooldrain");
+	}
 
 	/*
 	 * ensure correct priority and set paging parameters...
