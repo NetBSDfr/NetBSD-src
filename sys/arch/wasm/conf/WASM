@@ -56,6 +56,8 @@ file-system	TMPFS
 # master on /dev/ptmx open and auto-creates the matching /dev/pts/N slave
 # node (grantpt/unlockpt), which tmux needs to put a pane on a pty.
 file-system	PTYFS
+# procfs backs /proc (rc.local mounts it) and /dev/fd -> /proc/self/fd.
+file-system	PROCFS
 
 # Print kernel boot time (ms) before entering uvm_scheduler().
 options		BOOT_DURATION

@@ -1423,6 +1423,9 @@ wasm_i486_syscall(struct i486_vm *vm)
 		args[1] = (uint32_t)(uintptr_t)&ksv;
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
 		if (rv == 0) {
+			if (strcmp(ksv.f_mntfromname, "root_device") == 0)
+				strlcpy(ksv.f_mntfromname, "/dev/md0a",
+				    sizeof(ksv.f_mntfromname));
 			memcpy(dst, &ksv, head - 4);
 			memcpy(dst + head - 4, (uint8_t *)&ksv + head,
 			    sizeof(ksv) - head);
@@ -1471,8 +1474,30 @@ wasm_i486_syscall(struct i486_vm *vm)
 		if (rv > 0 && kbuf != NULL && gbuf != NULL) {
 			fill = (size_t)rv < n ? (size_t)rv : n;
 			for (gi = 0; gi < fill; gi++) {
-				uint8_t *k = (uint8_t *)kbuf + gi * ksz;
+				struct statvfs *ke =
+				    (struct statvfs *)((uint8_t *)kbuf +
+				    gi * ksz);
+				uint8_t *k = (uint8_t *)ke;
 				uint8_t *g = gbuf + gi * gstruct;
+
+				/*
+				 * The kernel labels the ffs root mount
+				 * "root_device" (vfs_rootmountalloc), but
+				 * smolBSD's basicrc fstab and its
+				 * `mount -u/-a` reference /dev/md0a; the
+				 * mismatch makes mount -a re-attempt / ("
+				 * mount_ffs: /dev/md0a on /") and mount -u
+				 * lose the fstype ("exec mount_ for /").
+				 * Present the root as /dev/md0a to the
+				 * guest here (the kernel's own mnt_stat is
+				 * relabelled at boot but reverts once rc
+				 * remounts).
+				 */
+				if (strcmp(ke->f_mntfromname,
+				    "root_device") == 0)
+					strlcpy(ke->f_mntfromname,
+					    "/dev/md0a",
+					    sizeof(ke->f_mntfromname));
 				memcpy(g, k, head - 4);
 				memcpy(g + head - 4, k + head, ksz - head);
 			}
