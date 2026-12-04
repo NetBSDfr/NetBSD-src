@@ -97,6 +97,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/conf.h>
 #include <sys/rnd.h>
 #include <fs/ptyfs/ptyfs.h>
+#include <ufs/ufs/ufsmount.h>
 #include <sys/stat.h>
 #include <sys/vfs_syscalls.h>
 #include <dev/cons.h>
@@ -241,6 +242,36 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS___fstat50]		= I486_PTR(1),
 	[SYS___statvfs190]	= I486_PTR(0) | I486_PTR(1),
 	[SYS___fstatvfs190]	= I486_PTR(1),
+	/*
+	 * Path-form syscalls that are already routed to the kernel's
+	 * sys_* in wasm_user_svc() but whose path slot was never listed
+	 * here: the kernel namei()'s an untranslated guest address, reads
+	 * garbage and fails ENOENT.  Visible at boot as chmod's "chmod:
+	 * /dev/null: No such file or directory" and as the MAKEDEV/pax
+	 * flood for /dev/fd ("Cannot create", "Cannot set file uid/gid
+	 * of", "Access/modification time set failed" -- mknod, chown and
+	 * lutimes respectively).
+	 *
+	 * Only namei'd path slots belong here.  A slot the kernel hands
+	 * to copyin()/copyout() must NOT be listed: those already resolve
+	 * a guest address (which is why getgroups() reports the right
+	 * groups with no entry), so translating one gives the kernel an
+	 * address it resolves a second time, and it then reads or writes
+	 * hbase-vbase bytes away from the intended object -- seen as a
+	 * freshly exec'd binary dying in ld.elf_so with %ebx = 0 while
+	 * jumping through its PLT.  A struct the kernel dereferences
+	 * (fcntl's struct flock, whose off_t also differs in alignment
+	 * between i386 and wasm32) needs a real marshal, not an entry
+	 * here.
+	 */
+	[SYS_chmod]		= I486_PTR(0),
+	[SYS_lchmod]		= I486_PTR(0),
+	[SYS_chown]		= I486_PTR(0),
+	[SYS_lchown]		= I486_PTR(0),
+	[SYS___mknod50]		= I486_PTR(0),
+	[SYS_mknodat]		= I486_PTR(1),	/* slot 0 is the dirfd */
+	[SYS___lutimes50]	= I486_PTR(0),	/* slot 1 is the timeval:
+						 * copyin, already resolved */
 	/* wait6(idtype, id, status, options, rusage, rusage_info) */
 	[SYS_wait6]		= I486_PTR(2) | I486_PTR(4) | I486_PTR(5),
 	[SYS___wait450]		= I486_PTR(1) | I486_PTR(3),
@@ -286,7 +317,9 @@ static const uint8_t i486_ptrmask[513] = {
 	[SYS_poll]		= I486_PTR(0),
 	/* __pollts50(fds, nfds, ts, mask): pollfd array and timespec are
 	 * guest pointers; without this ssh's KEX-timeout poll reads a bogus
-	 * fd array and never sees readable socket data. */
+	 * fd array and never sees readable socket data.  Slot 3 (sigset) is
+	 * deliberately NOT listed: it reaches copyin(), which already
+	 * resolves guest addresses (see the note above the path entries). */
 	[SYS___pollts50]	= I486_PTR(0) | I486_PTR(2),
 };
 
@@ -880,6 +913,15 @@ wasm_i486_syscall(struct i486_vm *vm)
 	}
 	case SYS_munmap: case SYS_madvise: case SYS_mprotect:
 	case SYS___msync13: case SYS___posix_fadvise50:
+		/*
+		 * rasctl(2) is ld.elf_so's RELRO request (make the
+		 * relocated text/textdata read-only).  Page protection is
+		 * stubbed here -- the guest image lives in one linear-memory
+		 * region the kernel hands out as-is -- so it is a no-op like
+		 * mprotect above.  Silence it: an "svc 343 unimplemented"
+		 * line follows every dynamically linked command otherwise.
+		 */
+	case SYS_rasctl:
 		wasm_i486_ret(vm, 0);
 		return;
 	case SYS__lwp_setprivate: {
@@ -1402,6 +1444,42 @@ wasm_i486_syscall(struct i486_vm *vm)
 		wasm_i486_ret(vm, rv);
 		return;
 	}
+	case SYS___statvfs190: {
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		struct statvfs ksv;
+		size_t head = offsetof(struct statvfs, f_spare);
+		uint8_t *dst;
+
+		if (w == NULL || w[0] == 0 || w[1] == 0 ||
+		    (dst = i486_h(&vm->m, w[1])) == NULL)
+			goto efault;
+		/*
+		 * Path form of __fstatvfs190: same layout skew, same fix.
+		 * mount(8) calls statvfs("/") to learn the fstype every
+		 * time it is pointed at "/" -- mount.c turns `mount <dev> /`
+		 * into an update (FLG_UPDATE, sbin/mount/mount.c) and then
+		 * takes the helper name from sf.f_fstypename.  Left empty
+		 * by the skew it execs "mount_" and dies with ENOENT
+		 * ("exec mount_ for /"), which is what basicrc's
+		 * `mount -u -o rw /dev/md0a /` and `mount -a` hit.
+		 */
+		args[0] = (uint32_t)(uintptr_t)i486_h(&vm->m, w[0]);
+		if (args[0] == 0)
+			goto efault;
+		args[1] = (uint32_t)(uintptr_t)&ksv;
+		args[2] = w[2];
+		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (rv == 0) {
+			if (strcmp(ksv.f_mntfromname, "root_device") == 0)
+				strlcpy(ksv.f_mntfromname, "/dev/md0a",
+				    sizeof(ksv.f_mntfromname));
+			memcpy(dst, &ksv, head - 4);
+			memcpy(dst + head - 4, (uint8_t *)&ksv + head,
+			    sizeof(ksv) - head);
+		}
+		wasm_i486_ret(vm, rv);
+		return;
+	}
 	case SYS___fstatvfs190: {
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
 		struct statvfs ksv;
@@ -1421,6 +1499,8 @@ wasm_i486_syscall(struct i486_vm *vm)
 		 */
 		args[0] = w[0];
 		args[1] = (uint32_t)(uintptr_t)&ksv;
+		args[2] = w[2];		/* STATVFS_* flags: pass through,
+					 * never leave the slot uninitialised */
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
 		if (rv == 0) {
 			if (strcmp(ksv.f_mntfromname, "root_device") == 0)
@@ -1470,6 +1550,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 		}
 		args[0] = (uint32_t)(uintptr_t)kbuf;
 		args[1] = (uint32_t)(kbuf != NULL ? kbufsz : 0);
+		args[2] = w[2];		/* MNT_WAIT/MNT_NOWAIT: pass through */
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
 		if (rv > 0 && kbuf != NULL && gbuf != NULL) {
 			fill = (size_t)rv < n ? (size_t)rv : n;
@@ -1504,6 +1585,65 @@ wasm_i486_syscall(struct i486_vm *vm)
 		}
 		if (kbuf != NULL)
 			kmem_free(kbuf, kbufsz);
+		wasm_i486_ret(vm, rv);
+		return;
+	}
+	case SYS___mount50: {
+		/*
+		 * __mount50(name, path, flags, data, data_len): the ptrmask
+		 * translates the three top-level guest pointers, but
+		 * mount_ffs(8) hands the kernel a struct ufs_args whose only
+		 * field (fspec) is itself a guest pointer -- into mount_ffs'
+		 * own stack.  ffs_mount namei_simple_user()s that field
+		 * directly, reads garbage, and every `mount -u /dev/md0a /'
+		 * and `mount -a' on the root line dies with ENOENT
+		 * ("mount_ffs: /dev/md0a on /: No such file or directory").
+		 * tmpfs/ptyfs/procfs escape this because their arg structs
+		 * hold inline arrays, not pointers (see the same nesting
+		 * problem handled for sendmsg/readv below).
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		struct ufs_args ua;
+		struct ufs_args *gu;
+		char *nm;
+		uint8_t *p;
+
+		if (w == NULL)
+			goto efault;
+		p = NULL;
+		if (w[0] != 0 && (p = i486_h(&vm->m, w[0])) == NULL)
+			goto efault;
+		args[0] = (uint32_t)(uintptr_t)p;
+		p = NULL;
+		if (w[1] != 0 && (p = i486_h(&vm->m, w[1])) == NULL)
+			goto efault;
+		args[1] = (uint32_t)(uintptr_t)p;
+		args[2] = w[2];
+		p = NULL;
+		if (w[3] != 0 && (p = i486_h(&vm->m, w[3])) == NULL)
+			goto efault;
+		args[3] = (uint32_t)(uintptr_t)p;
+		args[4] = w[4];
+		nm = (char *)(uintptr_t)args[0];
+		if (nm != NULL && args[3] != 0 && w[4] >= sizeof(ua) &&
+		    (strcmp(nm, "ffs") == 0 || strcmp(nm, "ufs") == 0)) {
+			gu = (struct ufs_args *)(uintptr_t)args[3];
+			ua = *gu;
+			if (ua.fspec != NULL) {
+				p = i486_h(&vm->m,
+				    (uint32_t)(uintptr_t)ua.fspec);
+				if (p == NULL)
+					goto efault;
+				ua.fspec = (char *)p;
+			}
+			args[3] = (uint32_t)(uintptr_t)&ua;
+		}
+		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (rv == WASM_BLOCK) {
+			vm->s.eip -= 2;	/* back over int $0x80: retry */
+			vm->stop = 1;
+			return;
+		}
 		wasm_i486_ret(vm, rv);
 		return;
 	}
@@ -2236,6 +2376,7 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 		struct sys_open_args oa;
 		int j, e2;
 		mode_t saved_cmask;
+
 
 		/*
 		 * The stock rescue image ships an empty /dev: its rc runs
