@@ -1714,6 +1714,9 @@ wasm_user_svc(int nr, int argp)
 	case SYS_chmod:
 		error = sys_chmod(l, (const struct sys_chmod_args *)uap, &rv);
 		break;
+	case SYS_chown:
+		error = sys_chown(l, (const struct sys_chown_args *)uap, &rv);
+		break;
 	case SYS_mknodat:
 		/* NetBSD 11 has no SYS_mknod: libc mknod(2) routes to
 		 * mknodat(AT_FDCWD,...).  basicrc's MAKEDEV needs it to
@@ -1755,7 +1758,59 @@ wasm_user_svc(int nr, int argp)
 		break;
 	case SYS___lutimes50:
 		error = sys___lutimes50(l,
-		    (const struct sys___lutimes50_args *)uap, &rv);
+		    (const struct sys___lutimes50_args *)uap,
+		    &rv);
+		break;
+	/*
+	 * Privilege / scheduling / sync syscalls.  rc's "Starting local
+	 * daemons" and login drop privileges (setgroups/setgid/setuid/
+	 * seteuid/setegid) and nice daemons (setpriority); without these
+	 * routed the default -EINVAL made every daemon fail, so init bailed
+	 * to shutdown -> halt -> reboot(2) (also EINVAL) -> single-user.
+	 */
+	case SYS_sync:
+		error = sys_sync(l, uap, &rv);
+		break;
+	case SYS_getgroups:
+		error = sys_getgroups(l,
+		    (const struct sys_getgroups_args *)uap, &rv);
+		break;
+	case SYS_setgroups:
+		error = sys_setgroups(l,
+		    (const struct sys_setgroups_args *)uap, &rv);
+		break;
+	case SYS_setpriority:
+		error = sys_setpriority(l,
+		    (const struct sys_setpriority_args *)uap, &rv);
+		break;
+	case SYS_getpriority:
+		error = sys_getpriority(l,
+		    (const struct sys_getpriority_args *)uap, &rv);
+		break;
+	case SYS_setuid:
+		error = sys_setuid(l, (const struct sys_setuid_args *)uap, &rv);
+		break;
+	case SYS_setgid:
+		error = sys_setgid(l, (const struct sys_setgid_args *)uap, &rv);
+		break;
+	case SYS_seteuid:
+		error = sys_seteuid(l, (const struct sys_seteuid_args *)uap,
+		    &rv);
+		break;
+	case SYS_setegid:
+		error = sys_setegid(l, (const struct sys_setegid_args *)uap,
+		    &rv);
+		break;
+	case SYS_setreuid:
+		error = sys_setreuid(l, (const struct sys_setreuid_args *)uap,
+		    &rv);
+		break;
+	case SYS_setregid:
+		error = sys_setregid(l, (const struct sys_setregid_args *)uap,
+		    &rv);
+		break;
+	case SYS_reboot:
+		error = sys_reboot(l, (const struct sys_reboot_args *)uap, &rv);
 		break;
 	case SYS_fpathconf:
 		error = sys_fpathconf(l,
@@ -1858,6 +1913,9 @@ wasm_user_svc(int nr, int argp)
 		break;
 	case SYS_pread:
 		error = sys_pread(l, (const struct sys_pread_args *)uap, &rv);
+		break;
+	case SYS_pwrite:
+		error = sys_pwrite(l, (const struct sys_pwrite_args *)uap, &rv);
 		break;
 	case SYS___acl_get_link:
 		error = sys___acl_get_link(l,
