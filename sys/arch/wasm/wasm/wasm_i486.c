@@ -1306,6 +1306,13 @@ wasm_i486_syscall(struct i486_vm *vm)
 		 * (i486_exec_setattr); mirror sys_issetugid(). */
 		wasm_i486_ret(vm, (curlwp->l_proc->p_flag & PK_SUGID) ? 1 : 0);
 		return;
+	case SYS___getlogin:
+		/* This wasm system has no utmp: sys_getlogin() would answer
+		 * ENXIO (no login name for the session leader) anyway.
+		 * Answer it here so resize(1) and friends fail quietly
+		 * instead of printing "svc 49 unimplemented" each boot. */
+		wasm_i486_ret(vm, -ENXIO);
+		return;
 	case SYS_pipe: {
 		register_t rvs[2] = { 0, 0 };
 
