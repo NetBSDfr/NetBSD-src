@@ -1686,6 +1686,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 		 */
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
 		struct ufs_args ua;
+		struct tmpfs_args ka;
 		struct ufs_args *gu;
 		char *nm;
 		uint8_t *p;
@@ -1733,9 +1734,11 @@ wasm_i486_syscall(struct i486_vm *vm)
 			 * field-by-field from the i386 (4-aligned) wire layout
 			 * into the kernel struct and report the kernel size.
 			 * (Same class of skew as the ffs fspec pointer above.)
+			 * ka is declared at the enclosing case scope so it stays
+			 * live until wasm_user_svc() copies it -- a pointer into a
+			 * block-scoped local would dangle by then.
 			 */
 			uint8_t *g = (uint8_t *)(uintptr_t)args[3];
-			struct tmpfs_args ka;
 			uint32_t u32;
 			uint64_t u64;
 
