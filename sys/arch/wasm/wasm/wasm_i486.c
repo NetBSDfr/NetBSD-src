@@ -1430,6 +1430,58 @@ wasm_i486_syscall(struct i486_vm *vm)
 		wasm_i486_ret(vm, rv);
 		return;
 	}
+	case SYS___getvfsstat90: {
+		/*
+		 * getmntinfo()/getvfsstat(): the kernel returns an ARRAY of
+		 * struct statvfs.  Same i386-vs-wasm32 64-bit alignment skew
+		 * as __fstatvfs190 above -- the name fields (f_fstypename,
+		 * f_mntonname, f_mntfromname) sit past the f_spare padding
+		 * hole, so a plain passthrough leaves them empty and `mount`
+		 * and `df` show blank device/type/mountpoint (and `mount -a`
+		 * then fails to see / as already mounted).  Run into a
+		 * kernel-local array, then pack each element into the guest
+		 * layout (4 bytes smaller).
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		size_t ksz = sizeof(struct statvfs);
+		size_t gstruct = ksz - 4;
+		size_t head = offsetof(struct statvfs, f_spare);
+		uint8_t *gbuf = NULL;
+		struct statvfs *kbuf = NULL;
+		size_t gsz, n = 0, kbufsz = 0, gi, fill;
+
+		if (w == NULL)
+			goto efault;
+		gsz = w[1];
+		if (gsz != 0) {
+			gbuf = i486_h(&vm->m, w[0]);
+			if (gbuf == NULL)
+				goto efault;
+			n = gsz / gstruct;
+			if (n > 256)
+				n = 256;
+			if (n > 0) {
+				kbufsz = n * ksz;
+				kbuf = kmem_alloc(kbufsz, KM_SLEEP);
+			}
+		}
+		args[0] = (uint32_t)(uintptr_t)kbuf;
+		args[1] = (uint32_t)(kbuf != NULL ? kbufsz : 0);
+		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (rv > 0 && kbuf != NULL && gbuf != NULL) {
+			fill = (size_t)rv < n ? (size_t)rv : n;
+			for (gi = 0; gi < fill; gi++) {
+				uint8_t *k = (uint8_t *)kbuf + gi * ksz;
+				uint8_t *g = gbuf + gi * gstruct;
+				memcpy(g, k, head - 4);
+				memcpy(g + head - 4, k + head, ksz - head);
+			}
+		}
+		if (kbuf != NULL)
+			kmem_free(kbuf, kbufsz);
+		wasm_i486_ret(vm, rv);
+		return;
+	}
 	case SYS_sendmsg: case SYS_recvmsg: {
 		/*
 		 * sendmsg/recvmsg carry nested guest pointers (msghdr ->
@@ -2257,6 +2309,20 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 			} else
 				printf("i486: no rnd major for /dev/urandom\n");
 		}
+
+		/*
+		 * /dev/md0a: the md(4) root-disk node.  basicrc rewrites
+		 * fstab's device column to /dev/md0a and then runs
+		 * `mount -u -o rw /dev/md0a /` and `mount -a`; with no such
+		 * node every fstab entry fails to resolve -- "mount_ffs:
+		 * realpath '/dev/md0a' failed" and "mount_tmpfs: tmpfs on
+		 * /var/shm: Invalid argument".  rootdev is the md0a dev_t
+		 * the kernel mounted root from (systm.h).
+		 */
+		e2 = do_sys_mknod(l, "/dev/md0a", S_IFBLK | 0640, rootdev,
+		    UIO_SYSSPACE);
+		if (e2 != 0)
+			printf("i486: mknod /dev/md0a failed: %d\n", e2);
 
 		/*
 		 * Unix98 ptys for tmux (and posix_openpt/grantpt/unlockpt):
