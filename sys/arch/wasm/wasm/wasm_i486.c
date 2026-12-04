@@ -94,6 +94,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/mman.h>
 #include <sys/namei.h>
 #include <sys/mount.h>
+#include <sys/kauth.h>
 #include <sys/conf.h>
 #include <sys/rnd.h>
 #include <fs/ptyfs/ptyfs.h>
@@ -548,6 +549,82 @@ i486_parse_shebang(const char *buf, size_t size, char *interp, size_t ilen,
  * script path is spliced into argv behind it, exactly as exec_script.c
  * does.  The interpreter may itself be a script; bounded to 4 rounds.
  */
+/*
+ * Mirror the MI credexec() set[ug]id handling (kern_exec.c) for the
+ * interpreter's in-place execve, which reloads the image without going
+ * through execve1()/exec_run().  Without this a set-id binary exec'd by the
+ * (non-root) guest shell keeps the caller's credentials and refuses to run
+ * (e.g. doas: "not installed setuid").  Look up the executed file and, if it
+ * is set-id -- not on a MNT_NOSUID mount, and not a "#!" script, since
+ * NetBSD ignores [ug]id on scripts -- copy the credential, switch euid/egid
+ * to the file owner, sync the saved ids, mark P_SUGID (which is what
+ * issetugid(2) reports) and publish the new master credential.  Best effort:
+ * any lookup error leaves the just-loaded program on the inherited cred.
+ */
+static void
+i486_exec_setattr(struct lwp *l, const char *path, int is_script)
+{
+	struct proc *p = l->l_proc;
+	struct nameidata nd;
+	struct pathbuf *pb;
+	struct vnode *vp;
+	struct vattr va;
+	int error;
+
+	if (is_script)
+		return;
+
+	pb = pathbuf_create(path);
+	if (pb == NULL)
+		return;
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF, pb);
+	error = namei(&nd);
+	pathbuf_destroy(pb);
+	if (error != 0)
+		return;
+	vp = nd.ni_vp;
+	error = VOP_GETATTR(vp, &va, l->l_cred);
+	if (error == 0 && vp->v_mount != NULL &&
+	    (vp->v_mount->mnt_flag & MNT_NOSUID) != 0)
+		va.va_mode &= ~(S_ISUID | S_ISGID);
+	vput(vp);
+	if (error != 0)
+		return;
+
+	if ((p->p_slflag & PSL_TRACED) == 0 &&
+	    (((va.va_mode & S_ISUID) != 0 &&
+	      kauth_cred_geteuid(l->l_cred) != va.va_uid) ||
+	     ((va.va_mode & S_ISGID) != 0 &&
+	      kauth_cred_getegid(l->l_cred) != va.va_gid))) {
+		proc_crmod_enter();
+		proc_crmod_leave(NULL, NULL, true);
+		l->l_cred = kauth_cred_copy(l->l_cred);
+		if (va.va_mode & S_ISUID)
+			kauth_cred_seteuid(l->l_cred, va.va_uid);
+		if (va.va_mode & S_ISGID)
+			kauth_cred_setegid(l->l_cred, va.va_gid);
+	} else if (kauth_cred_geteuid(l->l_cred) == kauth_cred_getuid(l->l_cred) &&
+	    kauth_cred_getegid(l->l_cred) == kauth_cred_getgid(l->l_cred)) {
+		p->p_flag &= ~PK_SUGID;
+	}
+
+	if (kauth_cred_geteuid(l->l_cred) != kauth_cred_getsvuid(l->l_cred) ||
+	    kauth_cred_getegid(l->l_cred) != kauth_cred_getsvgid(l->l_cred)) {
+		l->l_cred = kauth_cred_copy(l->l_cred);
+		kauth_cred_setsvuid(l->l_cred, kauth_cred_geteuid(l->l_cred));
+		kauth_cred_setsvgid(l->l_cred, kauth_cred_getegid(l->l_cred));
+	}
+
+	if (l->l_cred != p->p_cred) {
+		kauth_cred_t ocred;
+		mutex_enter(p->p_lock);
+		ocred = p->p_cred;
+		p->p_cred = kauth_cred_hold(l->l_cred);
+		mutex_exit(p->p_lock);
+		kauth_cred_free(ocred);
+	}
+}
+
 static int
 i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 {
@@ -557,7 +634,7 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 	void *buf = NULL;
 	size_t size = 0;
 	uint32_t p;
-	int i, m, n, argc, error;
+	int i, m, n, argc, error, script = 0;
 
 	if (!i486_str(vm, a[0], path, sizeof(path)))
 		return -ENAMETOOLONG;
@@ -604,6 +681,7 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 			error = -ENOEXEC;
 			goto out;
 		}
+		script = 1;
 		m = 0;
 		nargv[m++] = i486_kstrdup(interp);
 		if (iarg[0] != '\0' && m < I486_ARGC_MAX)
@@ -632,8 +710,10 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 	}
 
 	error = wasm_i486_reload(t, buf, size, kargv, kenvp, path);
-	if (error == 0)
+	if (error == 0) {
 		i486_set_pcomm(path);
+		i486_exec_setattr(curlwp, path, script);
+	}
 out:
 	if (buf != NULL)
 		kmem_free(buf, size);
@@ -1222,7 +1302,9 @@ wasm_i486_syscall(struct i486_vm *vm)
 		return;
 	}
 	case SYS_issetugid:
-		wasm_i486_ret(vm, 0);
+		/* The interpreter's own set[ug]id exec marks P_SUGID
+		 * (i486_exec_setattr); mirror sys_issetugid(). */
+		wasm_i486_ret(vm, (curlwp->l_proc->p_flag & PK_SUGID) ? 1 : 0);
 		return;
 	case SYS_pipe: {
 		register_t rvs[2] = { 0, 0 };
@@ -1637,6 +1719,35 @@ wasm_i486_syscall(struct i486_vm *vm)
 				ua.fspec = (char *)p;
 			}
 			args[3] = (uint32_t)(uintptr_t)&ua;
+		} else if (nm != NULL && strcmp(nm, "tmpfs") == 0 &&
+		    args[3] != 0 && w[4] == 32) {
+			/*
+			 * struct tmpfs_args carries 64-bit members (ta_nodes_max
+			 * : ino_t, ta_size_max : off_t) that the i386 ABI aligns
+			 * to 4 but wasm32 aligns to 8 -- 32 bytes on the i486
+			 * guest, 40 on the kernel.  tmpfs_mount() returns EINVAL
+			 * unless the passed size is exactly the kernel's
+			 * sizeof(struct tmpfs_args), so every userland mount of
+			 * tmpfs (mount_tmpfs: /var/shm) failed while the kernel's
+			 * own do_sys_mount (in-kernel struct) succeeded.  Repack
+			 * field-by-field from the i386 (4-aligned) wire layout
+			 * into the kernel struct and report the kernel size.
+			 * (Same class of skew as the ffs fspec pointer above.)
+			 */
+			uint8_t *g = (uint8_t *)(uintptr_t)args[3];
+			struct tmpfs_args ka;
+			uint32_t u32;
+			uint64_t u64;
+
+			memset(&ka, 0, sizeof(ka));
+			memcpy(&u32, g + 0, 4);  ka.ta_version = (int)u32;
+			memcpy(&u64, g + 4, 8);  ka.ta_nodes_max = (ino_t)u64;
+			memcpy(&u64, g + 12, 8); ka.ta_size_max = (off_t)u64;
+			memcpy(&u32, g + 20, 4); ka.ta_root_uid = (uid_t)u32;
+			memcpy(&u32, g + 24, 4); ka.ta_root_gid = (gid_t)u32;
+			memcpy(&u32, g + 28, 4); ka.ta_root_mode = (mode_t)u32;
+			args[3] = (uint32_t)(uintptr_t)&ka;
+			args[4] = sizeof(ka);
 		}
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
 		if (rv == WASM_BLOCK) {
