@@ -2158,6 +2158,7 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 		register_t rv;
 		struct sys_open_args oa;
 		int j, e2;
+		mode_t saved_cmask;
 
 		/*
 		 * The stock rescue image ships an empty /dev: its rc runs
@@ -2169,6 +2170,17 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 		 * execve context, where kernel namei resolves against the
 		 * mounted root.
 		 */
+		/*
+		 * do_sys_mknod/mkdir mask the mode with the process umask
+		 * (cwdi_cmask): 0666 would silently become 0644 and deny a
+		 * non-root login shell (bsdshell's `login -f -p bsd`) write
+		 * access to /dev/tty and /dev/null -- ksh then warns "No
+		 * controlling tty (open /dev/tty: Permission denied)".
+		 * Clear the mask for the seeding so the modes below are
+		 * exact (0666 shared nodes, 0600 console), restore after.
+		 */
+		saved_cmask = l->l_proc->p_cwdi->cwdi_cmask;
+		l->l_proc->p_cwdi->cwdi_cmask = 0;
 		memset(&ta, 0, sizeof(ta));
 		ta.ta_version = TMPFS_ARGS_VERSION;
 		ta.ta_root_mode = 0777;
@@ -2283,6 +2295,8 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 				printf("i486: mount ptyfs /dev/pts failed: "
 				    "%d\n", e2);
 		}
+
+		l->l_proc->p_cwdi->cwdi_cmask = saved_cmask;
 	}
 
 	return 0;
