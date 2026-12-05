@@ -1622,30 +1622,44 @@ wasm_i486_syscall(struct i486_vm *vm)
 			goto efault;
 		args[1] = (uint32_t)(uintptr_t)&st;
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
-		if (rv == -ENOENT && nr != SYS___fstat50 && w[0] != 0) {
+		if ((rv == -ENOENT || rv == -ENXIO) &&
+		    nr != SYS___fstat50 && w[0] != 0) {
 			/*
-			 * /dev/std{in,out,err} are answered at open time with
-			 * a dup (see the loader's SYS_open shim); mirror that
-			 * here so [ -e /dev/stdin ]-style probes agree with
-			 * the open.  fdesc(5) semantics: the alias stats as
-			 * the target descriptor's underlying object, so fstat
-			 * the matching std fd.  Strict whole-path match: a
-			 * relative ./dev/stdin must not be hijacked.
+			 * /dev/std{in,out,err} and /dev/fd/<N> are answered
+			 * at open time with a dup (see the loader's SYS_open
+			 * shim); mirror that here so [ -e /dev/stdin ] and
+			 * ls-style probes agree with the open.  fdesc(5)
+			 * semantics: the alias stats as the target
+			 * descriptor's underlying object, so fstat the
+			 * matching fd.  Strict whole-path / whole-numeric
+			 * match: a relative ./dev/stdin must not be
+			 * hijacked.  tmpfs answers the missing path with
+			 * ENXIO for some opens and ENOENT for stats, so
+			 * mirror accepts both.
 			 */
 			static const char *const stdalias[3] = {
 				"/dev/stdin", "/dev/stdout", "/dev/stderr"
 			};
+			const char *sp = (const char *)(uintptr_t)args[0];
+			const char *q;
 			int a;
 
-			for (a = 0; a < 3; a++) {
-				if (strcmp((const char *)
-				    (uintptr_t)args[0], stdalias[a]) != 0)
-					continue;
+			for (a = 0; a < 3; a++)
+				if (strcmp(sp, stdalias[a]) == 0)
+					break;
+			if (a == 3 && strncmp(sp, "/dev/fd/", 8) == 0) {
+				for (q = sp + 8, a = 0;
+				    *q >= '0' && *q <= '9'; q++)
+					a = a * 10 + (*q - '0');
+				if (q == sp + 8 || *q != '\0' ||
+				    a >= (1 << 20))
+					a = -1;
+			}
+			if (a >= 0) {
 				args[0] = (uint32_t)a;
 				if (wasm_user_svc(SYS___fstat50,
 				    (int)(uintptr_t)args) == 0)
 					rv = 0;
-				break;
 			}
 		}
 		if (rv == 0) {

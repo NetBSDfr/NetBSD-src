@@ -1774,35 +1774,50 @@ wasm_user_svc(int nr, int argp)
 			"/dev/stdin", "/dev/stdout", "/dev/stderr"
 		};
 		int k;
+		int dfd = -1;
+		const char *q;
 
 		oa = *(const struct sys_open_args *)uap;
 		op = (const char *)(uintptr_t)SCARG(&oa, path);
 		if (op != NULL) {
 			/*
-			 * /dev/std{in,out,err}: mtree symlinks into the
-			 * fdescfs /dev/fd namespace.  This kernel generation
-			 * has no in-tree fdescfs or devfs (qemu systems get
-			 * the links through their own /dev), and tmpfs-over-
-			 * /dev hides whatever the image baked, so programs
-			 * that reopen their standard streams by name get
-			 * ENOENT -- notably BSD sort, which opens "/dev/stdin"
-			 * whenever its input is not a regular file, dying
-			 * exit 2 on every `cmd | sort'.  Answer them with a
-			 * dup of the matching descriptor: fdesc's open plus
-			 * mode adjustment simplified to the descriptor's
-			 * actual (superset) mode.
+			 * /dev/std{in,out,err} and /dev/fd/<N>: the fdesc(5)
+			 * namespace.  mtree ships the std paths as symlinks
+			 * into /dev/fd, but this kernel generation has no
+			 * in-tree fdescfs or devfs (qemu systems get it
+			 * through their own /dev) and tmpfs-over-/dev hides
+			 * whatever the image baked, so programs that reopen
+			 * their descriptors by name get an error -- notably
+			 * BSD sort, which opens "/dev/stdin" whenever its
+			 * input is not a regular file (dies exit 2 on every
+			 * `cmd | sort'), and bash process substitution,
+			 * which opens "/dev/fd/63"-style paths for every
+			 * <(...) (killed powerline's job segment with
+			 * "bash: /dev/fd/63: Device not configured").
+			 * Answer them with a dup of the descriptor: fdesc's
+			 * open plus mode adjustment simplified to the
+			 * descriptor's actual (superset) mode; O_CLOEXEC
+			 * from the caller is not reproduced (fdesc does),
+			 * which only ever leaks a pipe fd to a grandchild.
 			 */
-			for (k = 0; k < 3; k++) {
-				if (strcmp(op, stdalias[k]) == 0) {
-					struct sys_dup_args sa;
-
-					SCARG(&sa, fd) = k;
-					error = sys_dup(l, &sa, &rv);
-					break;
-				}
+			for (k = 0; k < 3; k++)
+				if (strcmp(op, stdalias[k]) == 0)
+					dfd = k;
+			if (dfd < 0 && strncmp(op, "/dev/fd/", 8) == 0) {
+				for (q = op + 8, dfd = 0;
+				    *q >= '0' && *q <= '9'; q++)
+					dfd = dfd * 10 + (*q - '0');
+				if (q == op + 8 || *q != '\0' ||
+				    dfd >= (1 << 20))
+					dfd = -1;	/* not numeric */
 			}
-			if (k < 3)
+			if (dfd >= 0) {
+				struct sys_dup_args sa;
+
+				SCARG(&sa, fd) = dfd;
+				error = sys_dup(l, &sa, &rv);
 				break;
+			}
 			/*
 			 * The single-terminal console model has no meaningful
 			 * locking: /dev/tty and /dev/console are tmpfs nodes
