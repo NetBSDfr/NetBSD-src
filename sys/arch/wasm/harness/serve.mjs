@@ -40,6 +40,7 @@ const MIME = {
   '.wasm': 'application/wasm', '.h': 'text/plain; charset=utf-8',
   '.bin': 'application/octet-stream', '.json': 'application/json',
   '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.map': 'application/json',
+  '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf',
 };
 
 function serveStatic(req, res, urlPath) {
