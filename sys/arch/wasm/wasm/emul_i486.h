@@ -68,6 +68,10 @@ struct i486_state {
  * the epoch suspends in the host (JSPI) as before.
  */
 #define	WASM_BLOCK	1000000
+#define	WASM_SIGDELIVERED 1000001	/* poll shim delivered SIGCHLD handler:
+					 * svc must not complete; the handler
+					 * returns via the SIGRET sentinel,
+					 * which reports the svc as EINTR. */
 
 /*
  * wasm_i486_exec() return sentinel: the slice exhausted its instruction
@@ -134,5 +138,14 @@ struct i486_vm {
 
 uint8_t *i486_h(struct i486_mem *m, uint32_t va);	/* NULL if OOB */
 int  i486_run(struct i486_vm *vm, uint64_t max_steps);
+
+/*
+ * Cross-module SIGCHLD synthesis for poll-loop reapers: the poll shim
+ * (wasm_loader.c) calls wasm_i486_sigchld_before_block() before suspending
+ * a guest; it consults wasm_current_i486() (the running child's vm, NULL
+ * for init/native) and runs a registered SIGCHLD handler synchronously.
+ */
+int	wasm_i486_sigchld_before_block(void);	/* wasm_i486.c */
+void	*wasm_current_i486(void);		/* wasm_loader.c */
 
 #endif	/* _EMUL_I486_H_ */

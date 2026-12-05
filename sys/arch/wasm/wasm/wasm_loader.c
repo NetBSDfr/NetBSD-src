@@ -1264,6 +1264,19 @@ wasm_child_exited_count(void)
 }
 
 /*
+ * wasm_current_i486: the running child's i486 task (= its vm, the task's
+ * first member), or NULL for init and native wasm32 children.  Lets the
+ * i486 side act on behalf of whoever is executing a blocking svc.
+ */
+void *
+wasm_current_i486(void)
+{
+	if (wasm_current_child < 0)
+		return NULL;
+	return wasm_children[wasm_current_child].c_i486;
+}
+
+/*
  * wasm_child_live_count: number of this proc's children still running
  * (not yet exited).  The sigsuspend service uses it to decide whether to
  * block (a live child may still exit and raise SIGCHLD) rather than spin
@@ -2245,6 +2258,17 @@ wasm_user_svc(int nr, int argp)
 			error = sys_poll(l, &la, &rv);
 			if (error != 0 || rv != 0 || to == 0 || wasm_jspi == 0)
 				break;
+			/* No events and about to sleep: deliver a pending
+			 * SIGCHLD to polling reapers first.  tmux's server
+			 * (and peers like sshd) reap via a SIGCHLD handler
+			 * from the poll loop, never sigsuspend, so without
+			 * this synthesis dead children are never reaped and
+			 * their clients hang in poll forever.  The handler
+			 * runs guest-side, reaps via __wait450, answers the
+			 * peer; this svc comes back as EINTR and the guest
+			 * simply re-polls. */
+			if (wasm_i486_sigchld_before_block())
+				return WASM_SIGDELIVERED;
 			if (have_deadline) {
 				getnanouptime(&nowts);
 				if (nowts.tv_sec > deadline.tv_sec ||

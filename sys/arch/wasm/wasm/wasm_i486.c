@@ -390,6 +390,35 @@ i486_deliver_signal(struct i486_vm *vm, int signo)
 }
 
 /*
+ * wasm_i486_sigchld_before_block: poll-shim hook (wasm_loader.c).  The
+ * epoch model only hands out SIGCHLD on the sigsuspend service, but a
+ * server that reaps from its poll loop (tmux, sshd) never sigsuspends:
+ * without synthesis here its dead children are never reaped and the
+ * clients they were serving hang in poll forever.  If the running child
+ * is an i486 guest with a real (non-IGN, non-DFL) SIGCHLD handler and
+ * an unreaped child death, run the handler synchronously and return 1:
+ * the caller (the poll shim) must then abandon the svc with
+ * WASM_SIGDELIVERED so no register write clobbers the handler jump; the
+ * handler's return via the SIGRET sentinel reports the svc as EINTR, the
+ * guest re-polls, and by then the reap has answered the blocked peer.
+ */
+int
+wasm_i486_sigchld_before_block(void)
+{
+	struct i486_vm *vm = wasm_current_i486();
+
+	if (vm == NULL || vm->sig_handler[SIGCHLD] <= 1 ||
+	    wasm_child_exited_count() <= 0)
+		return (0);
+	i486_deliver_signal(vm, SIGCHLD);	/* eip now points at the
+						 * handler; the SIGRET
+						 * sentinel reports poll
+						 * as EINTR, like a real
+						 * interrupted syscall. */
+	return (1);
+}
+
+/*
  * Guest brk heap: image end .. image end + reserve.
  */
 static int
@@ -1882,6 +1911,10 @@ wasm_i486_syscall(struct i486_vm *vm)
 		vm->stop = 1;
 		return;
 	}
+	if (rv == WASM_SIGDELIVERED)
+		return;			/* poll shim jumped to the SIGCHLD
+					 * handler: do not complete the svc,
+					 * the SIGRET sentinel reports EINTR */
 	wasm_i486_ret(vm, rv);
 	return;
 
