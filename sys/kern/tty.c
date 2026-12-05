@@ -223,7 +223,24 @@ static kauth_listener_t tty_listener;
 
 #define	TTY_MINQSIZE	0x00400
 #define	TTY_MAXQSIZE	0x10000
-int tty_qsize = TTY_MINQSIZE;
+/*
+ * On wasm the scheduler is cooperative (JSPI): when ttwrite() hits the
+ * output-ring watermark it suspends, and the pty master reader runs
+ * precisely in that window -- deterministically observing the queue at
+ * an arbitrary byte boundary of a partial write.  A pane burst such as
+ * a tmux redraw (escape sequences plus text, >1024 bytes) is therefore
+ * delivered split mid-sequence; the reader's terminal parser resumes
+ * with pending CSI state and swallows the following byte (the boot
+ * banner rendered as "elcome to the ...").  Give wasm the largest
+ * queue so pane-sized writes complete without a watermark sleep and
+ * the reader only ever sees complete bursts.  kern.tty.qsize still
+ * tunes this at runtime.
+ */
+#ifdef __WASM
+int	tty_qsize = TTY_MAXQSIZE;
+#else
+int	tty_qsize = TTY_MINQSIZE;
+#endif
 
 static int
 tty_get_qsize(int *qsize, int newsize)
