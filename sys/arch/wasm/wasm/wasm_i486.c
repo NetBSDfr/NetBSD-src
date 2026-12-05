@@ -1963,6 +1963,24 @@ wasm_i486_syscall(struct i486_vm *vm)
 		args[1] = (uint32_t)(uintptr_t)&mh;
 		args[2] = w[2];
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (rv == WASM_BLOCK) {
+			/*
+			 * The marshalled msghdr/iovec live in this frame or in
+			 * the heap freed below: they must not outlive the
+			 * suspension.  Drop the heap and rewind over int $0x80
+			 * so the syscall is retried (and re-marshalled afresh)
+			 * on resume -- the same contract as the default path.
+			 * WASM_BLOCK is positive, so without this the recvmsg
+			 * copyback below would run and the guest would see the
+			 * sentinel as a byte count.
+			 */
+			if (ioheap != NULL)
+				kmem_free(ioheap,
+				    sizeof(*iovbuf) * (size_t)iovlen);
+			vm->s.eip -= 2;
+			vm->stop = 1;
+			return;
+		}
 		if (nr == SYS_recvmsg && rv >= 0) {
 			gm = (struct msghdr *)i486_h(&vm->m, w[1]);
 			if (gm != NULL) {
@@ -2002,6 +2020,17 @@ wasm_i486_syscall(struct i486_vm *vm)
 		args[1] = (uint32_t)(uintptr_t)iov;
 		args[2] = w[2];
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (rv == WASM_BLOCK) {
+			/* See the sendmsg/recvmsg case: the translated iovec
+			 * array is frame scratch; free, rewind, re-marshal on
+			 * the retried syscall. */
+			if (ioheap != NULL)
+				kmem_free(ioheap,
+				    sizeof(*iovbuf) * (size_t)iovcnt);
+			vm->s.eip -= 2;
+			vm->stop = 1;
+			return;
+		}
 		if (ioheap != NULL)
 			kmem_free(ioheap, sizeof(*iovbuf) * (size_t)iovcnt);
 		wasm_i486_ret(vm, rv);
