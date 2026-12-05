@@ -142,7 +142,7 @@ const _hostFns = {
       const n = Date.now();
       if (n - last > 200) process.stdout.write(`\n<<<gap ${n - last}ms @+${n - t0}ms>>>\n`);
       last = n;
-      process.stdout.write(String.fromCharCode(c >>> 0));
+      process.stdout.write(Buffer.from([c]));	// raw byte: fromCharCode + stdout's default utf8 double-encodes every >=0x80 byte (mangles UTF-8 console output)
       _xresp(c);
     }; })(),
     exit: () => { halted = true; console.error(`\n[host] jit compiles=${jitNext - 1} calls=${globalThis.__jitCalls || 0}`); console.error('\n[host] kernel requested exit'); process.exit(0); },

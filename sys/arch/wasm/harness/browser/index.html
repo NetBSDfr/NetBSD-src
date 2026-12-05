@@ -180,7 +180,10 @@ const jitMods = new Map();
 let jitNext = 1;
 
 const _hostFns = {
-  console_write: (c) => term.write(String.fromCharCode(c >>> 0)),
+  // raw bytes to xterm: write(string) treats JS code units as unicode
+  // codepoints, so fromCharCode(byte) makes xterm re-encode 0x80+ bytes
+  // as utf8 and the guest's UTF-8 output arrives as mojibake.
+  console_write: (c) => term.write(new Uint8Array([c]))
   exit: () => { halted = true; say('kernel requested exit'); },
   now: () => BigInt(Math.round(performance.now() * 1000)), // microseconds (i64)
   pcgtrace: () => {},
