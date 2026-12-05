@@ -389,6 +389,7 @@ wasm_loader_run(void)
 #define	WASM_CBLOCK_CHILD	3	/* wait6: runnable when a child exited */
 #define	WASM_CBLOCK_SOCKET	4	/* non-blocking connect: runnable (poll) */
 #define	WASM_CBLOCK_POLL	5	/* poll()/pty-read: no events yet */
+#define	WASM_CBLOCK_TIME	6	/* nanosleep: runnable at the deadline */
 #define	WASM_PSELECT_MAXFD	128	/* pselect fd cap (one pollfd per fd) */
 
 int	wasm_console_has_input(void);	/* nullcons_subr.c: line in input ring */
@@ -415,6 +416,8 @@ struct wasm_child {
 	uint64_t c_block_activity;	/* wasm_activity at poll-block time: the
 				 * child is runnable again once it changes (a peer
 				 * produced data) or input/child-exit wakes it */
+	uint64_t c_block_wake;	/* CBLOCK_TIME: nanouptime-usec deadline; kept
+			 * across slice entry (only the sleep service clears it) */
 	int	c_exited;
 	int		c_exitcode;
 	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
@@ -1191,6 +1194,20 @@ wasm_child_runnable(int32_t idx)
 			return wasm_console_has_input();
 		case WASM_CBLOCK_CHILD:
 			return wasm_child_has_exited(c->c_proc->p_pid);
+		case WASM_CBLOCK_TIME: {
+			struct timespec ts;
+			/* The guest clock advances only at syscall entry;
+			 * every slice may be blocked here (that is the
+			 * point), so tick it before the deadline check --
+			 * otherwise the clock freezes while all children
+			 * wait and the sleep deadline is never reached. */
+			wasm_clock_tick();
+			nanouptime(&ts);
+			if ((uint64_t)ts.tv_sec * 1000000u +
+			    ts.tv_nsec / 1000u >= c->c_block_wake)
+				return 1;
+			return 0;
+		}
 		case WASM_CBLOCK_POLL:
 			/* A poll()/pty-read waiter: wake on console input or
 			 * when any child has produced activity (a peer wrote to
@@ -1200,9 +1217,11 @@ wasm_child_runnable(int32_t idx)
 			 * the relay writes the rx ring from a node callback (no
 			 * syscall, no activity bump), so a socket reader would
 			 * sleep forever and the frame would never be drained. */
-			return wasm_console_has_input() ||
+			if (wasm_console_has_input() ||
 			    wasm_activity != c->c_block_activity ||
-			    wio_rx_pending();
+			    wio_rx_pending())
+				return 1;
+			return 0;
 		default:
 			return 1;	/* YIELD/SOCKET/NONE: run it */
 		}
@@ -1237,6 +1256,7 @@ wasm_child_steps(int32_t idx)
 }
 
 /* debug: dump the child table (dbg aid for the concurrency scheduler) */
+extern pid_t wasm_tty_fg_pgid;	/* defined below (i486 TIOCSPGRP capture) */
 void	wasm_dump_children(void);
 void
 wasm_dump_children(void)
@@ -1253,14 +1273,18 @@ wasm_dump_children(void)
 			nreg++;
 		if (c->c_exited)
 			nexit++;
-		printf("  idx %d pid %d ppid %d started %d running %d "
-		    "block %d exited %d forked %d\n", i,
+		printf("  idx %d pid %d ppid %d pgid %d started %d running %d "
+		    "block %d reason %d sigterm %d exited %d forked %d\n", i,
 		    (int)c->c_proc->p_pid, (int)c->c_parent,
-		    c->c_started, c->c_running, c->c_block, c->c_exited,
-		    c->c_forked);
+		    (int)c->c_proc->p_pgid,
+		    c->c_started, c->c_running, c->c_block, c->c_block_reason,
+		    c->c_sigterm, c->c_exited, c->c_forked);
 	}
-	printf("  current_child %d regions=%d exited_unreaped=%d\n",
-	    wasm_current_child, nreg, nexit);
+	printf("  current_child %d regions=%d exited_unreaped=%d "
+	    "reader %d fgpgid %d has_input %d activity %lld\n",
+	    wasm_current_child, nreg, nexit, wasm_console_reader,
+	    (int)wasm_tty_fg_pgid, wasm_console_has_input(),
+	    (long long)wasm_activity);
 }
 
 /*
@@ -1347,6 +1371,48 @@ wasm_child_live_count(void)
 		n++;
 	}
 	return n;
+}
+
+/*
+ * wasm_sleep_block: the guest nanosleep/clock_nanosleep service.
+ * The wasm kernel has no timer interrupt, and the host sleep import
+ * (wasm_host_sleep, a JSPI Suspending) suspends the whole in-flight
+ * runChild promise: the host pump awaits it, serializing every other
+ * slice behind it, so any sleeping child froze the console for the
+ * sleep's duration (reproduced by a plain background `sleep N').
+ * Block the child's slot with a wake deadline instead: the pump's
+ * idle cycle re-checks wasm_child_runnable within 16ms and the
+ * deadline wakes only this child.  Returns 1 when the child is
+ * (re-)armed and blocked, 0 when the deadline has passed (or the
+ * legacy single-threaded demo mode, which keeps the host sleep).
+ */
+void	wasm_host_sleep(uint32_t)
+    __attribute__((import_module("host"), import_name("sleep")));
+int	wasm_sleep_block(uint64_t);
+int
+wasm_sleep_block(uint64_t usec)
+{
+	struct wasm_child *c;
+	struct timespec ts;
+	uint64_t now;
+
+	nanouptime(&ts);
+	now = (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000u;
+	if (!wasm_concurrency || wasm_current_child < 0) {
+		wasm_host_sleep((uint32_t)(usec > 0xffffffffu ?
+		    0xffffffffu : usec));
+		return 0;
+	}
+	c = &wasm_children[wasm_current_child];
+	if (c->c_block_wake == 0)
+		c->c_block_wake = now + usec;
+	if (now < c->c_block_wake) {
+		c->c_block = 1;
+		c->c_block_reason = WASM_CBLOCK_TIME;
+		return 1;
+	}
+	c->c_block_wake = 0;
+	return 0;
 }
 
 /*
@@ -1450,9 +1516,15 @@ wasm_child_sigterm(void)
 
 /*
  * wasm_child_wait: shared wait4/wait6 service over the child table.
+ * options carries WNOHANG: a caller that asks not to block (bash's
+ * SIGCHLD reaper, tmux's event loop) must get 0 back at once when its
+ * children are still live -- blocking it on CBLOCK_CHILD instead froze
+ * the shell mid-prompt and tmux's input relay for the whole lifetime
+ * of any backgrounded job.
  */
 static int
-wasm_child_wait(idtype_t idtype, id_t id, int *status, register_t *rvp)
+wasm_child_wait(idtype_t idtype, id_t id, int options, int *status,
+    register_t *rvp)
 {
 	struct wasm_child *c;
 
@@ -1489,6 +1561,10 @@ wasm_child_wait(idtype_t idtype, id_t id, int *status, register_t *rvp)
 		}
 		if (live == 0)
 			return ECHILD;
+		if (options & WNOHANG) {
+			*rvp = 0;	/* live children, nothing to reap */
+			return 0;
+		}
 		/*
 		 * A child of ours that has never run: execute it as a
 		 * nested slice right here.  The caller may itself be a
@@ -2049,7 +2125,7 @@ wasm_user_svc(int nr, int argp)
 		pid_t pid = SCARG(wa, pid);
 
 		error = wasm_child_wait(pid == -1 ? P_ALL : P_PID,
-		    (id_t)pid, SCARG(wa, status), &rv);
+		    (id_t)pid, SCARG(wa, options), SCARG(wa, status), &rv);
 		if (error == WASM_BLOCK)
 			return WASM_BLOCK;
 		break;
@@ -2066,7 +2142,7 @@ wasm_user_svc(int nr, int argp)
 		const struct sys_wait6_args *wa = uap;
 
 		error = wasm_child_wait(SCARG(wa, idtype), SCARG(wa, id),
-		    SCARG(wa, status), &rv);
+		    SCARG(wa, options), SCARG(wa, status), &rv);
 		if (error == WASM_BLOCK)
 			return WASM_BLOCK;
 		break;

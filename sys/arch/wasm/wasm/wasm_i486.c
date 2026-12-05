@@ -144,6 +144,7 @@ struct wasm_i486_task {
 extern int wasm_user_svc(int, int);
 extern int wasm_in_child_slice(void);
 extern int wasm_sigsuspend_block(void);
+extern int wasm_sleep_block(uint64_t);
 extern int wasm_child_spawn(const char *, char *const *);
 extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
@@ -1562,7 +1563,11 @@ wasm_i486_syscall(struct i486_vm *vm)
 				goto efault;
 			memset(g, 0, 12);	/* nothing remaining */
 		}
-		wasm_host_sleep((uint32_t)usec);
+		if (wasm_sleep_block(usec)) {
+			vm->s.eip -= 2;	/* back over int $0x80: retry */
+			vm->stop = 1;
+			return;
+		}
 		wasm_i486_ret(vm, 0);
 		return;
 	}
@@ -1598,7 +1603,11 @@ wasm_i486_syscall(struct i486_vm *vm)
 		}
 		usec = (uint64_t)ts.tv_sec * 1000000u +
 		    (uint64_t)ts.tv_nsec / 1000u;
-		wasm_host_sleep((uint32_t)usec);
+		if (wasm_sleep_block(usec)) {
+			vm->s.eip -= 2;	/* back over int $0x80: retry */
+			vm->stop = 1;
+			return;
+		}
 		wasm_i486_ret(vm, 0);
 		return;
 	}
