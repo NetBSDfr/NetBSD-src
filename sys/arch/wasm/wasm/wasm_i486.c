@@ -96,6 +96,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/mount.h>
 #include <sys/kauth.h>
 #include <sys/conf.h>
+#include <sys/ttycom.h>
 #include <sys/rnd.h>
 #include <fs/ptyfs/ptyfs.h>
 #include <ufs/ufs/ufsmount.h>
@@ -935,6 +936,42 @@ i486_fd_is_ptyfs(int fd)
 	return r;
 }
 
+/*
+ * True if fd refers to the null console: /dev/console and /dev/tty are
+ * both mknod'd to cn_tab->cn_dev by the /dev seeding (single-terminal
+ * system), so their vnodes are the VCHR carrying that dev_t.  The ioctl
+ * shim emulates termios/window-size/fg-pgrp on these fds and must NOT
+ * answer for any other fd: answering for all fds makes every fd look
+ * like a tty (isatty(/dev/null) == true) and makes ttyname(3) -- which
+ * first issues ioctl(TIOCPTSNAME) and copies struct ptmget.sn on
+ * success -- return the empty string everywhere, which tmux's
+ * server_client_open() reads as "client tty equals my own tty" and it
+ * refuses its own terminal: "open terminal failed: can't use ".
+ */
+static bool
+i486_fd_is_console(int fd)
+{
+	struct file *fp;
+	bool r = false;
+
+	if (fd < 0)
+		return false;
+	fp = fd_getfile(fd);
+	if (fp != NULL) {
+		struct vnode *vp = fp->f_vnode;
+
+		if (vp != NULL && vp->v_type == VCHR) {
+			struct vattr va;
+
+			if (VOP_GETATTR(vp, &va, curlwp->l_cred) == 0 &&
+			    va.va_rdev == cn_tab->cn_dev)
+				r = true;
+		}
+		fd_putfile(fd);
+	}
+	return r;
+}
+
 static void
 wasm_i486_syscall(struct i486_vm *vm)
 {
@@ -1253,6 +1290,25 @@ wasm_i486_syscall(struct i486_vm *vm)
 			wasm_i486_ret(vm, rv);
 			return;
 		}
+		/*
+		 * Neither a pty nor the null console: the real ioctl path
+		 * decides.  Pipes and sockets then get honest FIONREAD/
+		 * FIONBIO/FIOSETOWN handling, and tty ioctls fail ENOTTY the
+		 * way a real tty driver refuses them -- isatty(/dev/null) and
+		 * ttyname(/dev/null) become false/NULL, which tmux relies on
+		 * (see i486_fd_is_console above).  The shim's emulation below
+		 * applies to the console fd only.
+		 */
+		if (!i486_fd_is_console(w[0])) {
+			if (w[2] != 0 && p == NULL)
+				goto efault;
+			args[0] = w[0];
+			args[1] = w[1];
+			args[2] = (uint32_t)(uintptr_t)p;
+			rv = wasm_user_svc(SYS_ioctl, (int)(uintptr_t)args);
+			wasm_i486_ret(vm, rv);
+			return;
+		}
 		switch (w[1]) {
 		case 0x402c7413u:		/* TIOCGETA */
 			if (p == NULL) {
@@ -1330,8 +1386,35 @@ wasm_i486_syscall(struct i486_vm *vm)
 				memcpy(p, ws, 8);
 			}
 			break;
+		case 0x48087448u:		/* TIOCPTSNAME (_IOR('t',72)) */
+			/*
+			 * ttyname(3) asks this of every fd and, on success,
+			 * copies ptm.sn as the tty's name.  Succeeding with an
+			 * untouched (zeroed) buffer would make ttyname() ""
+			 * for the console too; tmux compares the client's
+			 * ttyname against ""s from its own (non-tty) stdio
+			 * and rejects the terminal.  /dev/tty and /dev/console
+			 * are this node, so answer that name.  Not a pty pair:
+			 * cfd/sfd unused by ttyname(3).
+			 */
+			if (p == NULL) {
+				wasm_i486_ret(vm, EFAULT);
+				return;
+			}
+			{
+				struct ptmget *ptm = (struct ptmget *)p;
+
+				memset(ptm, 0, sizeof *ptm);
+				ptm->cfd = -1;
+				ptm->sfd = -1;
+				strlcpy(ptm->cn, "/dev/console",
+				    sizeof ptm->cn);
+				strlcpy(ptm->sn, "/dev/console",
+				    sizeof ptm->sn);
+			}
+			break;
 		default:
-			break;	/* generous: TIOCSETA, SPGRP ok */
+			break;	/* console keeps generous success (TIOCSCTTY...) */
 		}
 		wasm_i486_ret(vm, 0);
 		return;

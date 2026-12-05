@@ -73,6 +73,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/kmem.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
+#include <sys/ptrace.h>	/* proc_reparent */
 #include <sys/poll.h>
 #include <sys/select.h>
 #include <sys/socketvar.h>
@@ -547,6 +548,12 @@ wasm_proc_fork(struct proc *p1, int copyfds)
 	p2->p_pgrp = p1->p_pgrp;
 	LIST_INSERT_AFTER(p1, p2, p_pglist);
 	LIST_INSERT_HEAD(&allproc, p2, p_list);
+	/*
+	 * Link into the parent's child list: fixjobc() walks p_children, and
+	 * the exit-time teardown (below) reparents this list, so an unlinked
+	 * child would leave its orphans pointing at freed proc memory.
+	 */
+	LIST_INSERT_HEAD(&p1->p_children, p2, p_sibling);
 	atomic_inc_uint(&nprocs);
 	mutex_exit(&proc_lock);
 	return p2;
@@ -866,6 +873,17 @@ wasm_child_reap(struct wasm_child *c)
 	kmem_strfree(p->p_path);
 	uvmspace_free(p->p_vmspace);
 	mutex_enter(&proc_lock);
+	/*
+	 * Defensive linkage unlink: the exit path above normally does this
+	 * (p_pgrp NULL, p_sibling on init's child list), but a child reaped
+	 * without running that block must not stay linked -- the memory is
+	 * about to be freed and reused.
+	 */
+	if (p->p_pgrp != NULL) {
+		proc_leavepgrp(p);		/* releases proc_lock */
+		mutex_enter(&proc_lock);
+	}
+	LIST_REMOVE(p, p_sibling);
 	LIST_REMOVE(p, p_list);
 	atomic_dec_uint(&nprocs);
 	mutex_exit(&proc_lock);
@@ -1043,6 +1061,34 @@ wasm_run_child(int32_t idx)
 	wasm_console_reader = oldreader;
 	c->c_running = 0;
 	c->c_exited = 1;
+	/*
+	 * exit1-style process linkage teardown: adjust job control counts,
+	 * hand orphaned children to init, reparent self (keeps p_pptr valid
+	 * until reap), and unlink from the process group.  Without this a
+	 * freed proc stays linked in pg_members and in its parent's
+	 * p_children list; slab reuse then poisons both lists and the next
+	 * fixjobc()/orphanpg() walk freed garbage -- orphanpg's LIST_FOREACH
+	 * self-looped on a reused pglist link and parked the epoch slice
+	 * (first hit: bash's setpgid orphan-scan of pgrp 120 at 109 s),
+	 * starving the whole guest.  proc_leavepgrp() clears p_pgrp, so
+	 * wasm_child_reap() below skips the unlink if we already did it.
+	 */
+	{
+		struct proc *p = c->c_proc;
+		struct proc *child;
+
+		mutex_enter(&proc_lock);
+		if (p->p_pgrp != NULL)
+			fixjobc(p, p->p_pgrp, 0);
+		while ((child = LIST_FIRST(&p->p_children)) != NULL)
+			proc_reparent(child, initproc);
+		if (p->p_pgrp != NULL) {
+			proc_leavepgrp(p);	/* releases proc_lock */
+			mutex_enter(&proc_lock);
+		}
+		proc_reparent(p, initproc);	/* no-op if parent is init */
+		mutex_exit(&proc_lock);
+	}
 	/*
 	 * The exit above (fd_free) closed this child's pipe and socket
 	 * fds: bump the activity counter so a POLL-blocked reader
@@ -1582,6 +1628,7 @@ wasm_user_svc(int nr, int argp)
 	const void *uap = (const void *)(uintptr_t)argp;
 	register_t rv = 0;
 	struct lwp *l = curlwp;
+	int ispty = 0;
 	int error;
 
 	/* Keep the host-backed clock's timehands fresh (see clock.c). */
@@ -1622,6 +1669,7 @@ wasm_user_svc(int nr, int argp)
 		 * FNONBLOCK forced on and let the host scheduler run
 		 * pending children before the retry.
 		 */
+		ispty = 0;
 		for (;;) {
 			const struct sys_read_args *ra = uap;
 			file_t *fp;
@@ -1631,12 +1679,12 @@ wasm_user_svc(int nr, int argp)
 			if (fp != NULL) {
 				struct vnode *vp = fp->f_vnode;
 
+				ispty = fp->f_type == DTYPE_VNODE &&
+				    vp != NULL && vp->v_mount != NULL &&
+				    strcmp(vp->v_mount->mnt_stat.f_fstypename,
+					"ptyfs") == 0;
 				ispipe = fp->f_type == DTYPE_PIPE ||
-				    fp->f_type == DTYPE_SOCKET ||
-				    (fp->f_type == DTYPE_VNODE &&
-				     vp != NULL && vp->v_mount != NULL &&
-				     strcmp(vp->v_mount->mnt_stat.f_fstypename,
-					 "ptyfs") == 0);
+				    fp->f_type == DTYPE_SOCKET || ispty;
 				if (ispipe) {
 					wasnb = (fp->f_flag & FNONBLOCK) != 0;
 					fp->f_flag |= FNONBLOCK;
@@ -1679,9 +1727,14 @@ wasm_user_svc(int nr, int argp)
 					fd_putfile(SCARG(ra, fd));
 				}
 			}
-			if (error != EWOULDBLOCK || wasm_jspi == 0)
+			if (error != EWOULDBLOCK || wasm_jspi == 0 || wasnb)
 				break;
 			if (ispipe) {
+				if (wasm_i486_sigchld_before_block()) {
+					rv = 0;
+					error = EINTR;
+					break;
+				}
 				if (wasm_concurrency && wasm_current_child >= 0) {
 					wasm_children[wasm_current_child].c_block = 1;
 					wasm_children[wasm_current_child].c_block_reason =
@@ -1714,9 +1767,28 @@ wasm_user_svc(int nr, int argp)
 	case SYS_write:
 		error = sys_write(l, (const struct sys_write_args *)uap, &rv);
 		break;
-	case SYS_open:
-		error = sys_open(l, (const struct sys_open_args *)uap, &rv);
+	case SYS_open: {
+		/*
+		 * The single-terminal console model has no meaningful
+		 * locking: /dev/tty and /dev/console are tmpfs nodes whose
+		 * flock blocks.  tmux opens /dev/tty with O_EXLOCK in the
+		 * client and again in the server (tty_open); the client's
+		 * flock then wedges the server's open on the lockf cv --
+		 * no clock interrupt, no wakeup, silent hang.  Drop the
+		 * advisory-lock flags for those two paths.
+		 */
+		struct sys_open_args oa;
+		const char *op;
+
+		oa = *(const struct sys_open_args *)uap;
+		op = (const char *)(uintptr_t)SCARG(&oa, path);
+		if (op != NULL && (strcmp(op, "/dev/tty") == 0 ||
+		    strcmp(op, "/dev/console") == 0)) {
+			SCARG(&oa, flags) &= ~(O_EXLOCK | O_SHLOCK);
+		}
+		error = sys_open(l, &oa, &rv);
 		break;
+	}
 	case SYS___mount50:
 		/* name/path/data pointers are translated by the i486 ptrmask
 		 * before this is reached (see wasm_i486.c). */
@@ -2187,6 +2259,7 @@ wasm_user_svc(int nr, int argp)
 		file_t *fp;
 		struct socket *so;
 		short sostate;
+		int wasnb;
 
 		if (nr == SYS_paccept) {
 			pa = *(const struct sys_paccept_args *)uap;
@@ -2207,6 +2280,7 @@ wasm_user_svc(int nr, int argp)
 			so = fp->f_socket;
 			solock(so);
 			sostate = so->so_state;
+			wasnb = (fp->f_flag & FNONBLOCK) != 0;
 			so->so_state |= SS_NBIO;
 			sounlock(so);
 			fd_putfile(fd);
@@ -2224,7 +2298,7 @@ wasm_user_svc(int nr, int argp)
 				sounlock(so);
 				fd_putfile(fd);
 			}
-			if (error != EWOULDBLOCK || wasm_jspi == 0)
+			if (error != EWOULDBLOCK || wasm_jspi == 0 || wasnb)
 				break;
 			if (wasm_concurrency && wasm_current_child >= 0) {
 				wasm_children[wasm_current_child].c_block = 1;
