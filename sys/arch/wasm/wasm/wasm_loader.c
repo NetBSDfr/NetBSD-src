@@ -73,6 +73,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/kmem.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
+#include <sys/poll.h>
+#include <sys/select.h>
 #include <sys/socketvar.h>
 #include <sys/resourcevar.h>
 #include <sys/signalvar.h>
@@ -386,6 +388,7 @@ wasm_loader_run(void)
 #define	WASM_CBLOCK_CHILD	3	/* wait6: runnable when a child exited */
 #define	WASM_CBLOCK_SOCKET	4	/* non-blocking connect: runnable (poll) */
 #define	WASM_CBLOCK_POLL	5	/* poll()/pty-read: no events yet */
+#define	WASM_PSELECT_MAXFD	128	/* pselect fd cap (one pollfd per fd) */
 
 int	wasm_console_has_input(void);	/* nullcons_subr.c: line in input ring */
 
@@ -1496,6 +1499,83 @@ wasm_child_wait(idtype_t idtype, id_t id, int *status, register_t *rvp)
  */
 void	wasm_user_reboot(void);		/* exec_wasm32.c */
 
+/*
+ * wasm_ts_deadline_ms: absolute timespec deadline to the ms form the
+ * poll shim tracks; NULL (wait forever) and out-of-range become -1.
+ */
+static int
+wasm_ts_deadline_ms(const struct timespec *ts)
+{
+	int64_t ms;
+
+	if (ts == NULL)
+		return -1;
+	ms = (int64_t)ts->tv_sec * 1000 + ts->tv_nsec / 1000000;
+	return ms > INT_MAX || ms < 0 ? -1 : (int)ms;
+}
+
+/*
+ * wasm_poll_slice: the blocking shape shared by poll, __pollts50 and
+ * __pselect50.  The epoch model cannot cv_sleep in-kernel (no runnable
+ * LWP wakes the slice), so probe non-blocking and, on no events,
+ * suspend in the host so it can run other pending processes (a peer
+ * that would make an fd ready), then retry -- the same shape as the
+ * SYS_read pipe path.  A finite timeout (ms) gets a monotonic
+ * deadline; -1 waits forever.  Before suspending, deliver a pending
+ * SIGCHLD to polling reapers (see wasm_i486_sigchld_before_block).
+ * fds points to host-visible storage.  Returns 0 with *rvp = ready
+ * count, an errno, or WASM_BLOCK / WASM_SIGDELIVERED (which callers
+ * pass straight back to the dispatcher).
+ */
+static int
+wasm_poll_slice(struct lwp *l, struct sys_poll_args *la, int to,
+    register_t *rvp)
+{
+	struct timespec deadline, nowts;
+	register_t rv = 0;
+	int have_deadline = 0;
+	int error;
+
+	if (to > 0) {
+		getnanouptime(&deadline);
+		deadline.tv_sec += to / 1000;
+		deadline.tv_nsec += (long)(to % 1000) * 1000000L;
+		if (deadline.tv_nsec >= 1000000000L) {
+			deadline.tv_sec++;
+			deadline.tv_nsec -= 1000000000L;
+		}
+		have_deadline = 1;
+	}
+	for (;;) {
+		SCARG(la, timeout) = 0;	/* non-blocking probe */
+		error = sys_poll(l, la, &rv);
+		if (error != 0 || rv != 0 || to == 0 || wasm_jspi == 0)
+			break;
+		if (wasm_i486_sigchld_before_block())
+			return WASM_SIGDELIVERED;
+		if (have_deadline) {
+			getnanouptime(&nowts);
+			if (nowts.tv_sec > deadline.tv_sec ||
+			    (nowts.tv_sec == deadline.tv_sec &&
+			     nowts.tv_nsec >= deadline.tv_nsec)) {
+				rv = 0;	/* timed out, no events */
+				break;
+			}
+		}
+		if (wasm_concurrency && wasm_current_child >= 0) {
+			wasm_children[wasm_current_child].c_block = 1;
+			wasm_children[wasm_current_child].c_block_reason =
+			    WASM_CBLOCK_POLL;
+			wasm_children[wasm_current_child].c_block_activity =
+			    wasm_activity;
+			return WASM_BLOCK;
+		}
+		wasm_host_wait(WASM_WAIT_CHILD);
+	}
+	*rvp = rv;
+	return error;
+}
+
 int
 wasm_user_svc(int nr, int argp)
 {
@@ -2209,13 +2289,8 @@ wasm_user_svc(int nr, int argp)
 		break;
 	case SYS_poll: case SYS___pollts50: {
 		/*
-		 * Blocking poll: the epoch model cannot cv_sleep in-kernel
-		 * (no runnable LWP wakes the slice), so probe non-blocking
-		 * and, on no events, suspend in the host so it can run other
-		 * pending processes (a peer that would make an fd ready),
-		 * then retry -- the same shape as the SYS_read pipe path.
-		 * A finite timeout gets a monotonic deadline; -1 waits
-		 * forever.  tmux's libevent uses this after kqueue probing.
+		 * Blocking poll: see wasm_poll_slice for the shape.
+		 * tmux's libevent uses this after kqueue probing.
 		 * __pollts50 (ssh's KEX timeout) carries the deadline as a
 		 * timespec instead of ms; the sigmask is dropped (no async
 		 * signals in the epoch model, see SYS_paccept).
@@ -2225,68 +2300,104 @@ wasm_user_svc(int nr, int argp)
 
 		if (nr == SYS___pollts50) {
 			const struct sys___pollts50_args *pa = uap;
-			const struct timespec *ts = SCARG(pa, ts);
 
 			SCARG(&la, fds) = SCARG(pa, fds);
 			SCARG(&la, nfds) = SCARG(pa, nfds);
-			if (ts == NULL)
-				to = -1;
-			else {
-				int64_t ms = (int64_t)ts->tv_sec * 1000 +
-				    ts->tv_nsec / 1000000;
-				to = ms > INT_MAX || ms < 0 ? -1 : (int)ms;
-			}
+			to = wasm_ts_deadline_ms(SCARG(pa, ts));
 		} else {
 			la = *(const struct sys_poll_args *)uap;
 			to = SCARG(&la, timeout);
 		}
-		struct timespec deadline, nowts;
-		int have_deadline = 0;
+		error = wasm_poll_slice(l, &la, to, &rv);
+		if (error == WASM_BLOCK || error == WASM_SIGDELIVERED)
+			return error;
+		break;
+	}
+	case SYS___pselect50: {
+		/*
+		 * pselect(nd, in, ou, ex, ts, mask): bash 5.3's readline
+		 * waits for console input through this, so an
+		 * unimplemented svc logs the shell out at its first
+		 * prompt.  The i386 fd_set words are 32-bit fd_mask,
+		 * identical to this (wasm32) kernel's, so the guest sets
+		 * can be scanned and rewritten in place: convert to a
+		 * pollfd array, share wasm_poll_slice, map revents back
+		 * to the sets and return the ready count.  mask is
+		 * dropped (no async signals, see SYS_paccept).
+		 */
+		const struct sys___pselect50_args *pa = uap;
+		struct sys_poll_args la;
+		struct pollfd pf[WASM_PSELECT_MAXFD];
+		fd_set *in = SCARG(pa, in), *ou = SCARG(pa, ou);
+		fd_set *ex = SCARG(pa, ex);
+		int nd = SCARG(pa, nd), nfd = 0, i, to;
 
-		if (to > 0) {
-			getnanouptime(&deadline);
-			deadline.tv_sec += to / 1000;
-			deadline.tv_nsec += (long)(to % 1000) * 1000000L;
-			if (deadline.tv_nsec >= 1000000000L) {
-				deadline.tv_sec++;
-				deadline.tv_nsec -= 1000000000L;
-			}
-			have_deadline = 1;
+		if (nd < 0 || nd > WASM_PSELECT_MAXFD * 32) {
+			error = EINVAL;
+			break;
 		}
-		for (;;) {
-			SCARG(&la, timeout) = 0;	/* non-blocking probe */
-			error = sys_poll(l, &la, &rv);
-			if (error != 0 || rv != 0 || to == 0 || wasm_jspi == 0)
-				break;
-			/* No events and about to sleep: deliver a pending
-			 * SIGCHLD to polling reapers first.  tmux's server
-			 * (and peers like sshd) reap via a SIGCHLD handler
-			 * from the poll loop, never sigsuspend, so without
-			 * this synthesis dead children are never reaped and
-			 * their clients hang in poll forever.  The handler
-			 * runs guest-side, reaps via __wait450, answers the
-			 * peer; this svc comes back as EINTR and the guest
-			 * simply re-polls. */
-			if (wasm_i486_sigchld_before_block())
-				return WASM_SIGDELIVERED;
-			if (have_deadline) {
-				getnanouptime(&nowts);
-				if (nowts.tv_sec > deadline.tv_sec ||
-				    (nowts.tv_sec == deadline.tv_sec &&
-				     nowts.tv_nsec >= deadline.tv_nsec)) {
-					rv = 0;	/* timed out, no events */
-					break;
+		to = wasm_ts_deadline_ms(SCARG(pa, ts));
+		for (i = 0; i < nd && nfd < WASM_PSELECT_MAXFD; i++) {
+			short ev = 0;
+
+			if (in != NULL && FD_ISSET(i, in))
+				ev |= POLLIN;
+			if (ou != NULL && FD_ISSET(i, ou))
+				ev |= POLLOUT;
+			if (ex != NULL && FD_ISSET(i, ex))
+				ev |= POLLPRI;
+			if (ev == 0)
+				continue;
+			pf[nfd].fd = i;
+			pf[nfd].events = ev;
+			pf[nfd].revents = 0;
+			nfd++;
+		}
+		SCARG(&la, fds) = pf;
+		SCARG(&la, nfds) = nfd;
+		error = wasm_poll_slice(l, &la, to, &rv);
+		if (error == WASM_BLOCK || error == WASM_SIGDELIVERED)
+			return error;
+		if (error == 0 && rv > 0) {
+			int w, n = 0;
+
+			for (w = 0; w * __NFDBITS < nd; w++) {
+				fd_mask kr = 0, kw = 0, ke = 0;
+
+				for (i = 0; i < nfd; i++) {
+					fd_mask bit;
+					short re = pf[i].revents;
+
+					if (re == 0 ||
+					    (pf[i].fd / __NFDBITS) != w)
+						continue;
+					bit = (fd_mask)1 <<
+					    (pf[i].fd % __NFDBITS);
+					if (in != NULL && (re & (POLLIN |
+					    POLLERR | POLLHUP |
+					    POLLNVAL)) != 0) {
+						kr |= bit;
+						n++;
+					}
+					if (ou != NULL && (re & (POLLOUT |
+					    POLLERR | POLLHUP)) != 0) {
+						kw |= bit;
+						n++;
+					}
+					if (ex != NULL && (re & (POLLPRI |
+					    POLLERR | POLLHUP)) != 0) {
+						ke |= bit;
+						n++;
+					}
 				}
+				if (in != NULL)
+					in->fds_bits[w] &= kr;
+				if (ou != NULL)
+					ou->fds_bits[w] &= kw;
+				if (ex != NULL)
+					ex->fds_bits[w] &= ke;
 			}
-			if (wasm_concurrency && wasm_current_child >= 0) {
-				wasm_children[wasm_current_child].c_block = 1;
-				wasm_children[wasm_current_child].c_block_reason =
-				    WASM_CBLOCK_POLL;
-				wasm_children[wasm_current_child].c_block_activity =
-				    wasm_activity;
-				return WASM_BLOCK;
-			}
-			wasm_host_wait(WASM_WAIT_CHILD);
+			rv = n;
 		}
 		break;
 	}

@@ -322,6 +322,12 @@ static const uint8_t i486_ptrmask[513] = {
 	 * deliberately NOT listed: it reaches copyin(), which already
 	 * resolves guest addresses (see the note above the path entries). */
 	[SYS___pollts50]	= I486_PTR(0) | I486_PTR(2),
+	/* __pselect50(nd, in, ou, ex, ts, mask): the three fd_sets and the
+	 * timespec are guest pointers.  The fd_set words are 32-bit
+	 * fd_mask on i386, same as this kernel, so the pselect case in
+	 * wasm_loader.c scans them directly.  Slot 5 (mask) is dropped. */
+	[SYS___pselect50]	= I486_PTR(1) | I486_PTR(2) | I486_PTR(3) |
+				    I486_PTR(4),
 };
 
 /*
