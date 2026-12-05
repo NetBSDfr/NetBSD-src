@@ -138,13 +138,60 @@ const _xresp = (() => {
   };
 })();
 const _hostFns = {
-    console_write: (() => { const t0 = Date.now(); let last = t0; return (c) => {
-      const n = Date.now();
-      if (n - last > 200) process.stdout.write(`\n<<<gap ${n - last}ms @+${n - t0}ms>>>\n`);
-      last = n;
-      process.stdout.write(Buffer.from([c]));	// raw byte: fromCharCode + stdout's default utf8 double-encodes every >=0x80 byte (mangles UTF-8 console output)
-      _xresp(c);
-    }; })(),
+    // Raw byte -> stdout: fromCharCode + stdout's default utf8 double-encodes
+    // every >=0x80 byte (mangles UTF-8 console output), so feed bytes.
+    //
+    // tmux encodes "default foreground/background" as colour 16/17 on
+    // terminals whose entry lacks orig_pair ("op"); xterm's palette renders
+    // 16/17 as black, so every tmux default-colour span (e.g. the nbakery
+    // motd headline) comes out black-on-black.  Rewrite 38;5;16 -> 39 and
+    // 48;5;16|17 -> 49 -- exactly the orig_pair codes tmux itself emits when
+    // the entry declares op.  (wscons got away with plain 16/17 because it
+    // clamps palette indices >15 to a bright shade, which is why qemu looked
+    // right.)  Requires buffering each CSI to its final byte; _xresp keeps
+    // its byte-at-a-time order by being fed at every sink write.
+    console_write: (() => {
+      const t0 = Date.now(); let last = t0;
+      const out = (b) => { process.stdout.write(Buffer.from([b])); _xresp(b); };
+      const fixSgr = (p) => {
+        const t = p.split(';'), o = [];
+        for (let i = 0; i < t.length; i++) {
+          if ((t[i] === '38' || t[i] === '48') && t[i + 1] === '5' &&
+              (t[i + 2] === '16' || (t[i] === '48' && t[i + 2] === '17'))) {
+            o.push(t[i] === '38' ? '39' : '49'); i += 2; continue;
+          }
+          o.push(t[i]);
+        }
+        return o.join(';');
+      };
+      let csi = null;	// bytes collected between ESC [ and the final byte
+      return (c) => {
+        const n = Date.now();
+        if (n - last > 200 && process.env.XGAP)
+          process.stderr.write(`\n<<<gap ${n - last}ms @+${n - t0}ms>>>\n`);
+        last = n;
+        if (csi !== null) {
+          if (csi.length === 0) {
+            if (c === 0x5b) { csi.push(c); return; }	// ESC [ : CSI follows
+            out(0x1b); csi = null;			// some other ESC seq
+            if (c === 0x1b) { csi = []; return; }
+          } else if (c >= 0x20 && c <= 0x3f) {		// CSI parameter bytes
+            csi.push(c);
+            return;
+          } else if (c === 0x6d) {			// CSI ... m : SGR fixup
+            const f = fixSgr(String.fromCharCode(...csi.slice(1)));
+            process.stdout.write(Buffer.from([0x1b, 0x5b, ...Buffer.from(f), 0x6d]));
+            csi = null;
+            return;
+          } else {					// other CSI final byte
+            out(0x1b);
+            for (const b of csi) out(b);
+            csi = null;
+          }
+        } else if (c === 0x1b) { csi = []; return; }
+        out(c);
+      };
+    })(),
     exit: () => { halted = true; console.error(`\n[host] jit compiles=${jitNext - 1} calls=${globalThis.__jitCalls || 0}`); console.error('\n[host] kernel requested exit'); process.exit(0); },
     now: () => process.hrtime.bigint() / 1000n, // microseconds (i64; kernel BOOT_DURATION)
     pcgtrace: (() => { const t0 = Date.now(); return (w) => {

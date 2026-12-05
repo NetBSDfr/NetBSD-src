@@ -188,10 +188,50 @@ const jitMods = new Map();
 let jitNext = 1;
 
 const _hostFns = {
-  // raw bytes to xterm: write(string) treats JS code units as unicode
+  // Raw bytes to xterm: write(string) treats JS code units as unicode
   // codepoints, so fromCharCode(byte) makes xterm re-encode 0x80+ bytes
   // as utf8 and the guest's UTF-8 output arrives as mojibake.
-  console_write: (c) => term.write(new Uint8Array([c])),
+  //
+  // SGR fixup: tmux encodes "default fg/bg" as colour 16/17 when the outer
+  // terminal's entry lacks orig_pair ("op"); xterm palette 16/17 are black,
+  // so tmux default-colour text (nbakery motd headline) renders black-on-
+  // black.  Rewrite 38;5;16 -> 39 and 48;5;16|17 -> 49, the orig_pair codes
+  // tmux emits when op is present.  CSI is buffered to its final byte.
+  console_write: (() => {
+    const fixSgr = (p) => {
+      const t = p.split(';'), o = [];
+      for (let i = 0; i < t.length; i++) {
+        if ((t[i] === '38' || t[i] === '48') && t[i + 1] === '5' &&
+            (t[i + 2] === '16' || (t[i] === '48' && t[i + 2] === '17'))) {
+          o.push(t[i] === '38' ? '39' : '49'); i += 2; continue;
+        }
+        o.push(t[i]);
+      }
+      return o.join(';');
+    };
+    let csi = null;	// bytes collected between ESC [ and the final byte
+    return (c) => {
+      if (csi !== null) {
+        if (csi.length === 0) {
+          if (c === 0x5b) { csi.push(c); return; }	// ESC [ : CSI follows
+          term.write(new Uint8Array([0x1b])); csi = null;	// some other ESC seq
+          if (c === 0x1b) { csi = []; return; }
+        } else if (c >= 0x20 && c <= 0x3f) {		// CSI parameter bytes
+          csi.push(c);
+          return;
+        } else if (c === 0x6d) {			// CSI ... m : SGR fixup
+          const f = fixSgr(String.fromCharCode(...csi.slice(1)));
+          term.write(Uint8Array.from([0x1b, 0x5b, ...new TextEncoder().encode(f), 0x6d]));
+          csi = null;
+          return;
+        } else {					// other CSI final byte
+          term.write(Uint8Array.from([0x1b, ...csi]));
+          csi = null;
+        }
+      } else if (c === 0x1b) { csi = []; return; }
+      term.write(new Uint8Array([c]));
+    };
+  })(),
   exit: () => { halted = true; say('kernel requested exit'); },
   now: () => BigInt(Math.round(performance.now() * 1000)), // microseconds (i64)
   pcgtrace: () => {},
