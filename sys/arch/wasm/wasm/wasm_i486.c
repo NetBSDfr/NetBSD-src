@@ -1622,6 +1622,32 @@ wasm_i486_syscall(struct i486_vm *vm)
 			goto efault;
 		args[1] = (uint32_t)(uintptr_t)&st;
 		rv = wasm_user_svc(nr, (int)(uintptr_t)args);
+		if (rv == -ENOENT && nr != SYS___fstat50 && w[0] != 0) {
+			/*
+			 * /dev/std{in,out,err} are answered at open time with
+			 * a dup (see the loader's SYS_open shim); mirror that
+			 * here so [ -e /dev/stdin ]-style probes agree with
+			 * the open.  fdesc(5) semantics: the alias stats as
+			 * the target descriptor's underlying object, so fstat
+			 * the matching std fd.  Strict whole-path match: a
+			 * relative ./dev/stdin must not be hijacked.
+			 */
+			static const char *const stdalias[3] = {
+				"/dev/stdin", "/dev/stdout", "/dev/stderr"
+			};
+			int a;
+
+			for (a = 0; a < 3; a++) {
+				if (strcmp((const char *)
+				    (uintptr_t)args[0], stdalias[a]) != 0)
+					continue;
+				args[0] = (uint32_t)a;
+				if (wasm_user_svc(SYS___fstat50,
+				    (int)(uintptr_t)args) == 0)
+					rv = 0;
+				break;
+			}
+		}
 		if (rv == 0) {
 #define	PUT(off, val, sz) do { \
 	    uint64_t v_ = (uint64_t)(val); int j_; \

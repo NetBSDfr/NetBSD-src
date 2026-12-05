@@ -1768,23 +1768,55 @@ wasm_user_svc(int nr, int argp)
 		error = sys_write(l, (const struct sys_write_args *)uap, &rv);
 		break;
 	case SYS_open: {
-		/*
-		 * The single-terminal console model has no meaningful
-		 * locking: /dev/tty and /dev/console are tmpfs nodes whose
-		 * flock blocks.  tmux opens /dev/tty with O_EXLOCK in the
-		 * client and again in the server (tty_open); the client's
-		 * flock then wedges the server's open on the lockf cv --
-		 * no clock interrupt, no wakeup, silent hang.  Drop the
-		 * advisory-lock flags for those two paths.
-		 */
 		struct sys_open_args oa;
 		const char *op;
+		static const char *const stdalias[3] = {
+			"/dev/stdin", "/dev/stdout", "/dev/stderr"
+		};
+		int k;
 
 		oa = *(const struct sys_open_args *)uap;
 		op = (const char *)(uintptr_t)SCARG(&oa, path);
-		if (op != NULL && (strcmp(op, "/dev/tty") == 0 ||
-		    strcmp(op, "/dev/console") == 0)) {
-			SCARG(&oa, flags) &= ~(O_EXLOCK | O_SHLOCK);
+		if (op != NULL) {
+			/*
+			 * /dev/std{in,out,err}: mtree symlinks into the
+			 * fdescfs /dev/fd namespace.  This kernel generation
+			 * has no in-tree fdescfs or devfs (qemu systems get
+			 * the links through their own /dev), and tmpfs-over-
+			 * /dev hides whatever the image baked, so programs
+			 * that reopen their standard streams by name get
+			 * ENOENT -- notably BSD sort, which opens "/dev/stdin"
+			 * whenever its input is not a regular file, dying
+			 * exit 2 on every `cmd | sort'.  Answer them with a
+			 * dup of the matching descriptor: fdesc's open plus
+			 * mode adjustment simplified to the descriptor's
+			 * actual (superset) mode.
+			 */
+			for (k = 0; k < 3; k++) {
+				if (strcmp(op, stdalias[k]) == 0) {
+					struct sys_dup_args sa;
+
+					SCARG(&sa, fd) = k;
+					error = sys_dup(l, &sa, &rv);
+					break;
+				}
+			}
+			if (k < 3)
+				break;
+			/*
+			 * The single-terminal console model has no meaningful
+			 * locking: /dev/tty and /dev/console are tmpfs nodes
+			 * whose flock blocks.  tmux opens /dev/tty with
+			 * O_EXLOCK in the client and again in the server
+			 * (tty_open); the client's flock then wedges the
+			 * server's open on the lockf cv -- no clock
+			 * interrupt, no wakeup, silent hang.  Drop the
+			 * advisory-lock flags for those two paths.
+			 */
+			if (strcmp(op, "/dev/tty") == 0 ||
+			    strcmp(op, "/dev/console") == 0) {
+				SCARG(&oa, flags) &= ~(O_EXLOCK | O_SHLOCK);
+			}
 		}
 		error = sys_open(l, &oa, &rv);
 		break;
