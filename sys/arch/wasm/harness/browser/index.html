@@ -18,6 +18,11 @@
 <title>smolBSD/wasm</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
 <style>
+  /* JetBrains Mono Nerd Font (subset: latin, box/arrow/symbols, PUA icon
+     ranges incl. F0000-F07FF).  Powerline arrows and Nerd Font icons live
+     in the PUA, which stock "monospace" has no glyphs for. */
+  @font-face{font-family:'nbmono';src:url('fonts/JetBrainsMonoNFM-Regular.woff2') format('woff2');font-weight:normal;font-style:normal;font-display:swap}
+  @font-face{font-family:'nbmono';src:url('fonts/JetBrainsMonoNFM-Bold.woff2') format('woff2');font-weight:bold;font-style:normal;font-display:swap}
   html,body{margin:0;height:100%;background:#000}
   body{display:flex;flex-direction:column}
   #bar{font:12px monospace;color:#888;padding:4px 8px;flex:0 0 auto}
@@ -34,7 +39,10 @@
 <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
 <script type="module">
-const term = new Terminal({ convertEol: true, cursorBlink: true, fontSize: 14 });
+// Load the webfont before xterm measures cell metrics, else the grid is
+// sized from the fallback font and glyphs land in wrong-width cells.
+try { await document.fonts.load('14px nbmono'); await document.fonts.load('bold 14px nbmono'); } catch {}
+const term = new Terminal({ convertEol: true, cursorBlink: true, fontSize: 14, fontFamily: "'nbmono',monospace" });
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open(document.getElementById('term'));
@@ -48,7 +56,7 @@ const say = (s) => term.write('\r\n[host] ' + s + '\r\n');
 // travels in the ?root= query param so a reload re-boots the same image and
 // the URL is shareable.  Each name maps to ./rootimg-<name>.bin (a symlink
 // in this dir to the image under ../).
-const ROOTS = ['rescue-i386', 'bsdshell-i386'];
+const ROOTS = ['rescue-i386', 'bsdshell-i386', 'nbakery-i386'];
 const params = new URLSearchParams(location.search);
 // ?root= selects the image; the selector is a convenience list, not a
 // whitelist, so any name matching a deployed <name>.img is honoured.
@@ -183,7 +191,7 @@ const _hostFns = {
   // raw bytes to xterm: write(string) treats JS code units as unicode
   // codepoints, so fromCharCode(byte) makes xterm re-encode 0x80+ bytes
   // as utf8 and the guest's UTF-8 output arrives as mojibake.
-  console_write: (c) => term.write(new Uint8Array([c]))
+  console_write: (c) => term.write(new Uint8Array([c])),
   exit: () => { halted = true; say('kernel requested exit'); },
   now: () => BigInt(Math.round(performance.now() * 1000)), // microseconds (i64)
   pcgtrace: () => {},
