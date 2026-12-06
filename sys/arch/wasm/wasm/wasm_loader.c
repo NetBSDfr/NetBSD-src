@@ -2478,6 +2478,28 @@ wasm_user_svc(int nr, int argp)
 		error = 0;
 		break;
 	/*
+	 * libuv sizes its thread pool at startup from __sched_getaffinity (and
+	 * probes __sched_getparam); __sched_setaffinity/setparam are the matching
+	 * setters.  In the default arm they returned -EINVAL, which libuv surfaces
+	 * as "operation not permitted" (Neovim logs it at startup; it is unrelated
+	 * to the /sbin/init spawn bug that actually stalls the TUI).  The kernel
+	 * already tracks each LWP's real (single-CPU) affinity and priority, so
+	 * route to the in-tree handlers: getaffinity reports one usable CPU,
+	 * getparam reports SCHED_OTHER/priority 0, the setters succeed.
+	 */
+	case SYS__sched_setparam:
+		error = sys__sched_setparam(l, uap, &rv);
+		break;
+	case SYS__sched_getparam:
+		error = sys__sched_getparam(l, uap, &rv);
+		break;
+	case SYS__sched_setaffinity:
+		error = sys__sched_setaffinity(l, uap, &rv);
+		break;
+	case SYS__sched_getaffinity:
+		error = sys__sched_getaffinity(l, uap, &rv);
+		break;
+	/*
 	 * ioctl: the i486 shim (wasm_i486_syscall) handles the tty ioctls
 	 * itself (nullcons has no termios) and routes the network family
 	 * (group 'i': SIOC*) here with the data pointer already translated
