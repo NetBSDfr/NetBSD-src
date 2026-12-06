@@ -1821,6 +1821,92 @@ wasm_kevent_slice(struct lwp *l, const struct sys___kevent100_args *a,
 	return error;
 }
 
+/*
+ * wasm_write_slice: the blocking shape for write()/writev(), the mirror of
+ * the SYS_read shim in the dispatch.  A blocking write to a full pipe,
+ * socket or pty cv_sleeps inside the kernel, and no runnable LWP can wake
+ * that sleep in the epoch model: the slice never returns, so `cat bigfile |
+ * wc -c` strands forever once the pipe buffer fills (a reader's read only
+ * bumps wasm_activity -- there is no kernel wakeup that reaches here).
+ * Force FNONBLOCK for fd types whose writers can block, let the kernel
+ * return EWOULDBLOCK (or a partial write the guest will continue), and
+ * retry as a WASM_BLOCK child woken by activity -- which a draining reader
+ * now produces (see the SYS_read bump at the tail of wasm_user_svc).
+ * Fds that were already non-blocking keep their honest EWOULDBLOCK (libuv
+ * depends on it).
+ */
+static int
+wasm_write_slice(struct lwp *l, int nr, const void *uap, register_t *rvp)
+{
+	register_t rv = 0;
+	int error;
+
+	for (;;) {
+		const struct sys_write_args *wa = uap;	/* fd slot shared */
+		file_t *fp;
+		int isblockable = 0, wasnb = 0, wasnbio = 0;
+
+		fp = fd_getfile(SCARG(wa, fd));
+		if (fp != NULL) {
+			struct vnode *vp = fp->f_vnode;
+
+			isblockable = fp->f_type == DTYPE_PIPE ||
+			    fp->f_type == DTYPE_SOCKET ||
+			    (fp->f_type == DTYPE_VNODE && vp != NULL &&
+			     vp->v_mount != NULL &&
+			     strcmp(vp->v_mount->mnt_stat.f_fstypename,
+				 "ptyfs") == 0);
+			if (isblockable) {
+				wasnb = (fp->f_flag & FNONBLOCK) != 0;
+				fp->f_flag |= FNONBLOCK;
+				if (fp->f_type == DTYPE_SOCKET) {
+					struct socket *so = fp->f_socket;
+					solock(so);
+					wasnbio = (so->so_state &
+					    SS_NBIO) != 0;
+					so->so_state |= SS_NBIO;
+					sounlock(so);
+				}
+			}
+			fd_putfile(SCARG(wa, fd));
+		}
+		error = (nr == SYS_write) ?
+		    sys_write(l, uap, &rv) : sys_writev(l, uap, &rv);
+		if (isblockable) {
+			fp = fd_getfile(SCARG(wa, fd));
+			if (fp != NULL) {
+				if (!wasnb)
+					fp->f_flag &= ~FNONBLOCK;
+				if (fp->f_type == DTYPE_SOCKET && !wasnbio) {
+					struct socket *so = fp->f_socket;
+					solock(so);
+					so->so_state &= ~SS_NBIO;
+					sounlock(so);
+				}
+				fd_putfile(SCARG(wa, fd));
+			}
+		}
+		if (error != EWOULDBLOCK || wasm_jspi == 0 || wasnb)
+			break;
+		if (wasm_i486_sigchld_before_block()) {
+			rv = 0;
+			error = EINTR;
+			break;
+		}
+		if (wasm_concurrency && wasm_current_child >= 0) {
+			wasm_children[wasm_current_child].c_block = 1;
+			wasm_children[wasm_current_child].c_block_reason =
+			    WASM_CBLOCK_POLL;
+			wasm_children[wasm_current_child].c_block_activity =
+			    wasm_activity;
+			return WASM_BLOCK;
+		}
+		wasm_host_wait(WASM_WAIT_CHILD);
+	}
+	*rvp = rv;
+	return error;
+}
+
 int
 wasm_user_svc(int nr, int argp)
 {
@@ -1964,7 +2050,11 @@ wasm_user_svc(int nr, int argp)
 		}
 		break;
 	case SYS_write:
-		error = sys_write(l, (const struct sys_write_args *)uap, &rv);
+	case SYS_writev:
+		/* blocking writes: see wasm_write_slice */
+		error = wasm_write_slice(l, nr, uap, &rv);
+		if (error == WASM_BLOCK || error == WASM_SIGDELIVERED)
+			return error;
 		break;
 	case SYS_open: {
 		struct sys_open_args oa;
@@ -2563,9 +2653,6 @@ wasm_user_svc(int nr, int argp)
 	case SYS_readv:
 		error = sys_readv(l, uap, &rv);
 		break;
-	case SYS_writev:
-		error = sys_writev(l, uap, &rv);
-		break;
 	case SYS_getsockname:
 		error = sys_getsockname(l, uap, &rv);
 		break;
@@ -2772,11 +2859,22 @@ wasm_user_svc(int nr, int argp)
 	 * bumped on poll itself, so a blocked child does not wake itself.
 	 * writev matters as much as write: the tmux server feeds the pane pty
 	 * with writev(), so without it the pane shell blocked reading its
-	 * slave is never woken by the keystrokes the server delivers. */
+	 * slave is never woken by the keystrokes the server delivers.
+	 * Reads matter the other way round: a child blocked writing (cat of a
+	 * 57KB ANSI art into the full pty outq, or into a full pipe) only
+	 * resumes once its reader drains -- and that drain is invisible
+	 * unless the reader's read() bumps.  Without it /bin/cat /etc/smol.ansi
+	 * stalls after the first buffer (~12 lines of art) and
+	 * /bin/cat bigfile | wc -c deadlocks forever.  Gated on rv > 0 so a
+	 * blocked reader polling empty never wakes itself. */
 	switch (nr) {
 	case SYS_write: case SYS_writev: case SYS_sendto: case SYS_sendmsg:
 	case SYS_connect: case SYS_accept: case SYS_close: case SYS_exit:
 		wasm_activity++;
+		break;
+	case SYS_read: case SYS_readv:
+		if (error == 0 && (ssize_t)rv > 0)
+			wasm_activity++;
 		break;
 	}
 
