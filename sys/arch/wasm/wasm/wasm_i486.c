@@ -755,8 +755,20 @@ i486_execve(struct wasm_i486_task *t, const uint32_t *a)
 
 	error = wasm_i486_reload(t, buf, size, kargv, kenvp, path);
 	if (error == 0) {
+		struct proc *xp = curlwp->l_proc;
+
 		i486_set_pcomm(path);
 		i486_exec_setattr(curlwp, path, script);
+		/*
+		 * Mirror execve(2): publish the executed image in p_path so
+		 * sysctl KERN_PROC_PATHNAME (libuv uv_exepath(), and anything
+		 * that re-execs its own binary) reports the running program.
+		 * Without this p_path stayed "/sbin/init" from boot, so nvim's
+		 * uv_spawn re-exec'd /sbin/init and aborted its TUI.
+		 */
+		if (xp->p_path != NULL)
+			kmem_strfree(xp->p_path);
+		xp->p_path = kmem_strdupsize(path, NULL, KM_SLEEP);
 	}
 out:
 	if (buf != NULL)
