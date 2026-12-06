@@ -1833,7 +1833,11 @@ wasm_kevent_slice(struct lwp *l, const struct sys___kevent100_args *a,
  * retry as a WASM_BLOCK child woken by activity -- which a draining reader
  * now produces (see the SYS_read bump at the tail of wasm_user_svc).
  * Fds that were already non-blocking keep their honest EWOULDBLOCK (libuv
- * depends on it).
+ * depends on it) -- except pty slave fds: the tmux pane hands the login
+ * shell an O_NONBLOCK stdout, and stdio writers (cat of the 57 KB boot
+ * motd) treat EAGAIN as fatal and strand the art mid-file, so retry
+ * those transparently: on a real system the pane slave is blocking and
+ * the writer sleeps.
  */
 static int
 wasm_write_slice(struct lwp *l, int nr, const void *uap, register_t *rvp)
@@ -1844,18 +1848,18 @@ wasm_write_slice(struct lwp *l, int nr, const void *uap, register_t *rvp)
 	for (;;) {
 		const struct sys_write_args *wa = uap;	/* fd slot shared */
 		file_t *fp;
-		int isblockable = 0, wasnb = 0, wasnbio = 0;
+		int isblockable = 0, ispty = 0, wasnb = 0, wasnbio = 0;
 
 		fp = fd_getfile(SCARG(wa, fd));
 		if (fp != NULL) {
 			struct vnode *vp = fp->f_vnode;
 
+			ispty = fp->f_type == DTYPE_VNODE && vp != NULL &&
+			    vp->v_mount != NULL &&
+			    strcmp(vp->v_mount->mnt_stat.f_fstypename,
+				"ptyfs") == 0;
 			isblockable = fp->f_type == DTYPE_PIPE ||
-			    fp->f_type == DTYPE_SOCKET ||
-			    (fp->f_type == DTYPE_VNODE && vp != NULL &&
-			     vp->v_mount != NULL &&
-			     strcmp(vp->v_mount->mnt_stat.f_fstypename,
-				 "ptyfs") == 0);
+			    fp->f_type == DTYPE_SOCKET || ispty;
 			if (isblockable) {
 				wasnb = (fp->f_flag & FNONBLOCK) != 0;
 				fp->f_flag |= FNONBLOCK;
@@ -1886,7 +1890,8 @@ wasm_write_slice(struct lwp *l, int nr, const void *uap, register_t *rvp)
 				fd_putfile(SCARG(wa, fd));
 			}
 		}
-		if (error != EWOULDBLOCK || wasm_jspi == 0 || wasnb)
+		if (error != EWOULDBLOCK || wasm_jspi == 0 ||
+		    (wasnb && !ispty))
 			break;
 		if (wasm_i486_sigchld_before_block()) {
 			rv = 0;
