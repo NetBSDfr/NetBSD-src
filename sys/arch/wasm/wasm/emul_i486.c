@@ -2610,7 +2610,7 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 			case 0x51: case 0x54: case 0x55: case 0x56:
 			case 0x57: case 0x58: case 0x59: case 0x5a:
 			case 0x5b: case 0x5c: case 0x5d: case 0x5e:
-			case 0x5f: case 0x6e: case 0x6f: case 0x7e:
+			case 0x5f: case 0x6e: case 0x6f: case 0x70: case 0x7e:
 			case 0x7f: case 0xc6: case 0xd6: case 0xdb:
 			case 0xdf: case 0xeb: case 0xef:
 				if (decode_modrm(vm, &rm))
@@ -2821,6 +2821,27 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 						else if (eq)
 							f |= I486_ZF;
 						s->eflags = f;
+						break;
+					}
+					case 0x70: {	/* pshuflw(66)/pshufhw(F3)/
+							 * pshufd(none): xmm, xmm/m128, ib */
+						uint32_t ib;
+						if (fetch8(vm, &ib) ||
+						    x_rd(vm, &rm, a, 16))
+							return I486_FAULT;
+						if (sz == 2) {	/* pshuflw: low 4 words from src */
+							for (i = 0; i < 4; i++)
+								x_cpy(dst + i * 2,
+								    a + ((ib >> (2 * i)) & 3) * 2, 2);
+						} else if (rep == 1) {/* pshufhw: high 4 words */
+							for (i = 0; i < 4; i++)
+								x_cpy(dst + 8 + i * 2,
+								    a + 8 + ((ib >> (2 * i)) & 3) * 2, 2);
+						} else {		/* pshufd: 4 dwords from src */
+							for (i = 0; i < 4; i++)
+								x_cpy(dst + i * 4,
+								    a + ((ib >> (2 * i)) & 3) * 4, 4);
+						}
 						break;
 					}
 					case 0x6e:	/* movd/movq -> xmm */
