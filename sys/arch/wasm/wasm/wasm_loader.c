@@ -918,13 +918,24 @@ wasm_child_reap(struct wasm_child *c)
 }
 
 /*
- * wasm_fd_teardown_nonblock: force FNONBLOCK on every open file before the
- * exiting child's fd_free().  Closing a pty slave otherwise runs ttylclose()
+ * wasm_fd_teardown_nonblock: force FNONBLOCK on the exiting child's vnode
+ * files before fd_free().  Closing a pty slave otherwise runs ttylclose()
  * -> ttywflush(), which blocks draining the output queue to the master --
  * but the master's holder (e.g. the tmux server) cannot be scheduled while
  * this child slice runs synchronously, so the drain never completes and the
  * child's exit wedges (no prompt after `exit` in tmux).  With FNONBLOCK set,
  * ttylclose flushes the queues instead of waiting for the peer.
+ *
+ * Pipes and sockets must NOT be stamped: their file objects are routinely
+ * shared with live processes (fork hands the same file_t to children), and
+ * the stamp outlives this child in every co-holder's descriptor.  An
+ * interposing shell child that exits mid-pipeline (e.g. the mkdir inside
+ * MAKEDEV's pax_after subshell) would otherwise leave the pipeline's shared
+ * pipe born O_NONBLOCK for its final consumer: pax(1)'s specfile reader
+ * treats one EWOULDBLOCK on stdin as EOF, aborts the walk silently, and the
+ * generator drowns in EPIPE (`echo: mkdev: write error' storm at boot).
+ * Neither pipe_close() nor soo_close() can block draining a peer queue, so
+ * the wedge this function exists for cannot occur on those types anyway.
  */
 static void
 wasm_fd_teardown_nonblock(void)
@@ -943,7 +954,7 @@ wasm_fd_teardown_nonblock(void)
 		if (ff == NULL)
 			continue;
 		fp = ff->ff_file;
-		if (fp != NULL)
+		if (fp != NULL && fp->f_type == DTYPE_VNODE)
 			fp->f_flag |= FNONBLOCK;
 	}
 }
