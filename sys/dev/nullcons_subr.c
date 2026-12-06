@@ -39,6 +39,8 @@ __KERNEL_RCSID(0, "$NetBSD: nullcons_subr.c,v 1.13 2014/07/25 08:10:35 dholland 
 #include <sys/conf.h>
 #include <sys/poll.h>
 #include <sys/vnode.h>
+#include <sys/select.h>
+#include <sys/event.h>
 
 #include <dev/cons.h>
 
@@ -50,6 +52,9 @@ dev_type_read(nullcndev_read);
 dev_type_ioctl(nullcndev_ioctl);
 dev_type_tty(nullcndev_tty);
 dev_type_poll(nullcndev_poll);
+#ifdef __WASM
+dev_type_kqfilter(nullcndev_kqfilter);
+#endif
 
 static int	nullcons_newdev(struct consdev *);
 #ifdef __WASM
@@ -87,7 +92,11 @@ const struct cdevsw nullcn_devsw = {
 	.d_poll = nopoll,
 #endif
 	.d_mmap = nommap,
+#ifdef __WASM
+	.d_kqfilter = nullcndev_kqfilter,
+#else
 	.d_kqfilter = ttykqfilter,
+#endif
 	.d_discard = nodiscard,
 	.d_flag = D_TTY
 };
@@ -112,6 +121,10 @@ static u_int nullcn_in_head;		/* host writes here */
 static u_int nullcn_in_tail;		/* reads drain from here */
 static int nullcn_eof;			/* host stdin closed: reads see EOF */
 static int nullcn_eof_pending;		/* VEOF on empty line: one read sees EOF */
+
+/* kqueue attachment points: input readiness lives in the ring above */
+static struct selinfo nullcn_rsel;
+static struct selinfo nullcn_wsel;
 
 /*
  * Minimal canonical line discipline for the console.  nullcons has no tty
@@ -218,6 +231,7 @@ nullcn_flush_line(int addnl)
 			nullcn_in_head = next;
 		}
 	}
+	selnotify(&nullcn_rsel, 0, 0);
 }
 
 int
@@ -252,6 +266,7 @@ wasm_console_input(int c)
 			nullcn_inq[nullcn_in_head] = (uint8_t)c;
 			nullcn_in_head = next;
 		}
+		selnotify(&nullcn_rsel, 0, 0);
 		if (TECHO && c >= 0x20 && c < 0x7f)
 			nullcnputc(NODEV, c);
 		return 1;
@@ -269,8 +284,10 @@ wasm_console_input(int c)
 	if (TVEOF != 0 && c == TVEOF) {	/* VEOF */
 		if (nullcn_llen > 0)
 			nullcn_flush_line(0);
-		else
+		else {
 			nullcn_eof_pending = 1;
+			selnotify(&nullcn_rsel, 0, 0);
+		}
 		return 1;
 	}
 	if (c == '\b' || c == 0x7f) {	/* VERASE */
@@ -309,6 +326,7 @@ wasm_console_eof(void)
 {
 
 	nullcn_eof = 1;
+	selnotify(&nullcn_rsel, 0, 0);
 }
 #endif /* __WASM */
 
@@ -338,6 +356,84 @@ nullcndev_read(dev_t dev, struct uio *uio, int flag)
 	return EIO;
 #endif
 }
+
+#ifdef __WASM
+/*
+ * kqueue for the console (push model).  Console input lives in the
+ * nullcn_inq ring above, not in the tty rawq, so ttykqfilter's
+ * filt_ttyread would never see it: attach our own filters to private
+ * selinfos and have the input pushers (wasm_console_input,
+ * nullcn_flush_line, VEOF, wasm_console_eof) fire selnotify(), which
+ * KNOTE's the list.  kqueue_register() queries f_event at attach, so
+ * input buffered before the kevent(EV_ADD) is reported too.
+ */
+static int
+nullcnfilt_read(struct knote *kn, long hint)
+{
+	u_int cc = (nullcn_in_head - nullcn_in_tail + NULLCN_INQ) %
+	    NULLCN_INQ;
+
+	if (cc == 0 && (nullcn_eof || nullcn_eof_pending))
+		cc = 1;			/* EOF is readable */
+	kn->kn_data = cc;
+	return cc > 0;
+}
+
+static void
+nullcnfilt_rdetach(struct knote *kn)
+{
+
+	selremove_knote(&nullcn_rsel, kn);
+}
+
+static const struct filterops nullcnread_filtops = {
+	.f_flags = FILTEROP_ISFD,
+	.f_attach = NULL,
+	.f_detach = nullcnfilt_rdetach,
+	.f_event = nullcnfilt_read,
+};
+
+static int
+nullcnfilt_write(struct knote *kn, long hint)
+{
+
+	kn->kn_data = 65536;		/* console writes never block */
+	return 1;
+}
+
+static void
+nullcnfilt_wdetach(struct knote *kn)
+{
+
+	selremove_knote(&nullcn_wsel, kn);
+}
+
+static const struct filterops nullcnwrite_filtops = {
+	.f_flags = FILTEROP_ISFD,
+	.f_attach = NULL,
+	.f_detach = nullcnfilt_wdetach,
+	.f_event = nullcnfilt_write,
+};
+
+int
+nullcndev_kqfilter(dev_t dev, struct knote *kn)
+{
+
+	switch (kn->kn_filter) {
+	case EVFILT_READ:
+		kn->kn_fop = &nullcnread_filtops;
+		selrecord_knote(&nullcn_rsel, kn);
+		break;
+	case EVFILT_WRITE:
+		kn->kn_fop = &nullcnwrite_filtops;
+		selrecord_knote(&nullcn_wsel, kn);
+		break;
+	default:
+		return EINVAL;
+	}
+	return 0;
+}
+#endif /* __WASM */
 
 int
 nullcndev_poll(dev_t dev, int events, struct lwp *l)

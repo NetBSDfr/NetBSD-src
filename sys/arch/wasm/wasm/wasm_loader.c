@@ -390,6 +390,7 @@ wasm_loader_run(void)
 #define	WASM_CBLOCK_SOCKET	4	/* non-blocking connect: runnable (poll) */
 #define	WASM_CBLOCK_POLL	5	/* poll()/pty-read: no events yet */
 #define	WASM_CBLOCK_TIME	6	/* nanosleep: runnable at the deadline */
+#define	WASM_CBLOCK_KEVENT	7	/* kevent: events, input, or timeout */
 #define	WASM_PSELECT_MAXFD	128	/* pselect fd cap (one pollfd per fd) */
 
 int	wasm_console_has_input(void);	/* nullcons_subr.c: line in input ring */
@@ -418,6 +419,10 @@ struct wasm_child {
 				 * produced data) or input/child-exit wakes it */
 	uint64_t c_block_wake;	/* CBLOCK_TIME: nanouptime-usec deadline; kept
 			 * across slice entry (only the sleep service clears it) */
+	int	c_kev_pending;	/* kevent(): fd of the kqueue whose changelist
+			 * was already applied before a block; retries must pass
+			 * nchanges=0 (kevent is stateful unlike poll).  Kept
+			 * across slice entry, like c_block_wake; -1 = none. */
 	int	c_exited;
 	int		c_exitcode;
 	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
@@ -719,6 +724,7 @@ wasm_child_spawn(const char *path, char *const *uargv)
 	c->c_proc = p2;
 	c->c_parent = p1->p_pid;
 	c->c_slot = slot;
+	c->c_kev_pending = -1;
 	c->c_started = 0;
 	c->c_running = 0;
 	c->c_exited = 0;
@@ -843,6 +849,7 @@ wasm_i486_fork(struct i486_vm *vm)
 	c->c_proc = p2;
 	c->c_parent = p1->p_pid;
 	c->c_slot = -1;
+	c->c_kev_pending = -1;
 	c->c_i486 = t2;
 	c->c_forked = 1;
 	c->c_started = 0;
@@ -1222,6 +1229,25 @@ wasm_child_runnable(int32_t idx)
 			    wio_rx_pending())
 				return 1;
 			return 0;
+		case WASM_CBLOCK_KEVENT:
+			/* kevent(): the poll wake conditions, plus the caller's
+			 * timeout -- libuv (nvim) always passes one, and the
+			 * EVFILT_TIMER expiry must wake it even with no other
+			 * activity.  Tick the host clock like CBLOCK_TIME: while
+			 * every child blocks, nothing else advances it. */
+			{
+				struct timespec ts;
+				if (wasm_console_has_input() ||
+				    wasm_activity != c->c_block_activity ||
+				    wio_rx_pending())
+					return 1;
+				wasm_clock_tick();
+				nanouptime(&ts);
+				if ((uint64_t)ts.tv_sec * 1000000u +
+				    ts.tv_nsec / 1000u >= c->c_block_wake)
+					return 1;
+				return 0;
+			}
 		default:
 			return 1;	/* YIELD/SOCKET/NONE: run it */
 		}
@@ -1690,6 +1716,103 @@ wasm_poll_slice(struct lwp *l, struct sys_poll_args *la, int to,
 			    WASM_CBLOCK_POLL;
 			wasm_children[wasm_current_child].c_block_activity =
 			    wasm_activity;
+			return WASM_BLOCK;
+		}
+		wasm_host_wait(WASM_WAIT_CHILD);
+	}
+	*rvp = rv;
+	return error;
+}
+
+/*
+ * wasm_kevent_slice: the blocking shape for __kevent100 (nvim/libuv, and
+ * libevent if kqueue ever beats poll).  i386 and wasm32 agree on the
+ * byte layout of struct kevent and struct timespec (32-bit pointers,
+ * int64 "data" at 4-byte alignment in both), and the kernel's
+ * copyin/copyout are memcpy over the guest address space, so the
+ * (already pointer-translated) args go straight to sys___kevent100.
+ *
+ * Blocking mirrors wasm_poll_slice: force timeout {0,0}, probe, and if
+ * nothing is ready return WASM_BLOCK so the host re-runs the slice when
+ * input, peer activity, a net frame, or the caller's timeout wakes it
+ * (see WASM_CBLOCK_KEVENT).  EVFILT_TIMER fires because wasm_clock_tick
+ * advances the guest clock every svc entry and every wake check, and the
+ * kernel's timer knotes land on the kqueue ready list.
+ *
+ * One subtlety beyond poll: kevent is STATEFUL.  The changelist is
+ * applied on the first pass; a retry that re-applied it would turn every
+ * EV_DELETE into a spurious ENOENT event the second time.  So c_block
+ * records c_kev_pending = kq fd, and a retry that finds it set passes
+ * nchanges=0.  It is cleared when the call finally returns events,
+ * times out, or errors.
+ */
+static int
+wasm_kevent_slice(struct lwp *l, const struct sys___kevent100_args *a,
+    register_t *rvp)
+{
+	struct timespec deadline, nowts, ts0 = { 0, 0 };
+	struct wasm_child *c = wasm_current_child >= 0 ?
+	    &wasm_children[wasm_current_child] : NULL;
+	register_t rv = 0;
+	const struct timespec *ts = SCARG(a, timeout);
+	int64_t to_ms;
+	int have_deadline = 0, reapplied = 0, error;
+
+	/* caller timeout: NULL or negative = infinite; 0 = pure non-blocking */
+	if (ts == NULL || ts->tv_sec < 0)
+		to_ms = -1;
+	else
+		to_ms = ts->tv_sec * 1000 + ts->tv_nsec / 1000000;
+
+	if (to_ms > 0) {
+		getnanouptime(&deadline);
+		deadline.tv_sec += to_ms / 1000;
+		have_deadline = 1;
+	}
+
+	for (;;) {
+		struct sys___kevent100_args la = *a;
+
+		if (c != NULL && !reapplied && c->c_kev_pending ==
+		    SCARG(a, fd)) {
+			/* retry after a block: the changelist is already in
+			 * the kernel; probe for events only. */
+			SCARG(&la, nchanges) = 0;
+			reapplied = 1;
+		}
+		SCARG(&la, timeout) = &ts0;
+		error = sys___kevent100(l, &la, &rv);
+		if (error != 0 || rv != 0 || to_ms == 0 || wasm_jspi == 0) {
+			if (error != 0 || rv != 0 || to_ms == 0) {
+				if (c != NULL && c->c_kev_pending ==
+				    SCARG(a, fd))
+					c->c_kev_pending = -1;
+			}
+			break;
+		}
+		if (wasm_i486_sigchld_before_block())
+			return WASM_SIGDELIVERED;
+		if (have_deadline) {
+			wasm_clock_tick();
+			nanouptime(&nowts);
+			if (nowts.tv_sec > deadline.tv_sec ||
+			    (nowts.tv_sec == deadline.tv_sec &&
+			     nowts.tv_nsec >= deadline.tv_nsec)) {
+				rv = 0;	/* timed out, no events */
+				if (c != NULL && c->c_kev_pending ==
+				    SCARG(a, fd))
+					c->c_kev_pending = -1;
+				break;
+			}
+		}
+		if (wasm_concurrency && wasm_current_child >= 0) {
+			c->c_block = 1;
+			c->c_block_reason = WASM_CBLOCK_KEVENT;
+			c->c_block_activity = wasm_activity;
+			c->c_block_wake = have_deadline ?
+			    (uint64_t)deadline.tv_sec * 1000000u +
+			    (uint64_t)deadline.tv_nsec / 1000u : UINT64_MAX;
+			c->c_kev_pending = SCARG(a, fd);
 			return WASM_BLOCK;
 		}
 		wasm_host_wait(WASM_WAIT_CHILD);
@@ -2476,10 +2599,34 @@ wasm_user_svc(int nr, int argp)
 	case SYS_kqueue:
 		error = sys_kqueue(l, uap, &rv);
 		break;
+	case SYS___kevent100:
+		/* kevent must block like poll, so it goes through
+		 * wasm_kevent_slice rather than sys_* direct -- but route it
+		 * only for libuv (nvim), which cannot run without kqueue.
+		 * As soon as kevent() succeeds, libevent (tmux) switches its
+		 * entire loop from poll to kqueue, and that switch is not
+		 * proven here: after the server double-fork its reinit
+		 * registers EV_ADD/READ on fd -1 (evsig socket never made)
+		 * and the DELETE storm that follows empties the kqueue,
+		 * wedging the server.  While kevent() answers ENOSYS, tmux
+		 * stays on the poll shim the whole battery covers. */
+		if (strcmp(l->l_proc->p_comm, "nvim") != 0) {
+			error = ENOSYS;
+			break;
+		}
+		error = wasm_kevent_slice(l, uap, &rv);
+		if (error == WASM_BLOCK || error == WASM_SIGDELIVERED)
+			return error;
+		break;
 	case SYS_minherit:
 		/* ssh uses MINHERIT_ZERO on secret buffers (explicit_bzero);
 		 * the kernel implements it, the shim just lacked the route. */
 		error = sys_minherit(l, uap, &rv);
+		break;
+	case SYS_pathconf:
+		/* nvim/libuv queries _PC_PATH_MAX through this (fpathconf is
+		 * routed above); kern/vfs_syscalls.c implements it. */
+		error = sys_pathconf(l, uap, &rv);
 		break;
 	case SYS___getvfsstat90:
 		error = sys___getvfsstat90(l, uap, &rv);

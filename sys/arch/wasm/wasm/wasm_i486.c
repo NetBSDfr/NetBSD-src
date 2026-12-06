@@ -324,6 +324,13 @@ static const uint8_t i486_ptrmask[513] = {
 	 * deliberately NOT listed: it reaches copyin(), which already
 	 * resolves guest addresses (see the note above the path entries). */
 	[SYS___pollts50]	= I486_PTR(0) | I486_PTR(2),
+	/* __kevent100(fd, changelist, nchanges, eventlist, nevents, timeout):
+	 * struct kevent and timespec are byte-identical i386<->wasm32
+	 * (32-bit pointers, 64-bit time_t) and the kernel's copyin/copyout
+	 * are plain memcpy, so the lists pass through untranslated apart
+	 * from the guest->host pointer translation this mask performs. */
+	[SYS___kevent100]	= I486_PTR(1) | I486_PTR(3) | I486_PTR(5),
+	[SYS_pathconf]		= I486_PTR(0),
 	/* __pselect50(nd, in, ou, ex, ts, mask): the three fd_sets and the
 	 * timespec are guest pointers.  The fd_set words are 32-bit
 	 * fd_mask on i386, same as this kernel, so the pselect case in
@@ -2460,6 +2467,7 @@ wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
 	t->vm.fptop = 0;		/* fresh x87 state for the new image */
 	t->vm.fpsw = 0;
 	t->vm.fpcw = 0x037f;
+	memset(t->vm.xmm, 0, sizeof(t->vm.xmm));	/* fresh SSE state */
 	/* exec resets signal handlers to default and clears any pending
 	 * synchronous delivery from the old image */
 	memset(t->vm.sig_handler, 0, sizeof(t->vm.sig_handler));
