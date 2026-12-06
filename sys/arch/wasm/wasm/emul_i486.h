@@ -134,6 +134,14 @@ struct i486_vm {
 	int	 fptop;		/* top-of-stack index 0..7 */
 	uint16_t fpsw;
 	uint16_t fpcw;		/* control word (default 0x037f) */
+
+	/*
+	 * SSE/SSE2 register file: 16 x 128-bit in little-endian byte
+	 * order.  32-bit mode has no REX so only xmm0-7 are encodable,
+	 * but the file is full width so snapshots stay uniform.  MMX is
+	 * not modelled (its aliasing with xmm is ignored).
+	 */
+	uint8_t xmm[16][16];
 };
 
 uint8_t *i486_h(struct i486_mem *m, uint32_t va);	/* NULL if OOB */

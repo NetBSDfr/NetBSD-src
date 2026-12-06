@@ -1600,6 +1600,108 @@ fpu_exec(struct i486_vm *vm, int op)
 	return 0;
 }
 
+/*
+ * SSE/SSE2 subset -- what stock compilers and libm emit: the mov family
+ * (movss/movsd/movups/movaps/movdqa/movlps/movldup/unpck), bitwise logic
+ * (and/or/andn/xor plus pand/por/pandn/pxor), scalar and packed add/sub/
+ * mul/div/min/max/sqrt, si<->fp and ss<->sd conversions, (u)comis flags,
+ * shufps/pd, movd/movq.  The mandatory prefix selects the variant: none
+ * = packed single, 66 = packed double, F3 = scalar float, F2 = scalar
+ * double (the run loop parked F3/F2 in "rep" and 66 in "sz == 2").
+ * Host double/float arithmetic matches hardware IEEE semantics closely
+ * enough for userland; NaN payload subtleties are not modelled.
+ */
+static void
+x_cpy(uint8_t *d, const uint8_t *s, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		d[i] = s[i];
+}
+
+static double
+x_getd(const uint8_t *p)
+{
+	double v;
+
+	x_cpy((uint8_t *)&v, p, 8);
+	return v;
+}
+
+static float
+x_getf(const uint8_t *p)
+{
+	float v;
+
+	x_cpy((uint8_t *)&v, p, 4);
+	return v;
+}
+
+static void
+x_putd(uint8_t *p, double v)
+{
+
+	x_cpy(p, (const uint8_t *)&v, 8);
+}
+
+static void
+x_putf(uint8_t *p, float v)
+{
+
+	x_cpy(p, (const uint8_t *)&v, 4);
+}
+
+/* SSE operand read: full 16 bytes from an xmm register (reg form), n
+ * bytes from guest memory.  Callers of scalar ops just ignore the rest. */
+static int
+x_rd(struct i486_vm *vm, struct rm *rm, uint8_t *out, int n)
+{
+	uint8_t *p;
+
+	if (rm->isreg) {
+		x_cpy(out, vm->xmm[rm->rmreg], 16);
+		return 0;
+	}
+	p = i486_h(&vm->m, rm->va);
+	if (p == NULL || (uint32_t)(rm->va - vm->m.vbase) + n > vm->m.size) {
+		vm->fault_va = rm->va;
+		return -1;
+	}
+	x_cpy(out, p, n);
+	return 0;
+}
+
+/* SSE store form: always to guest memory (reg-form stores are illegal). */
+static int
+x_st(struct i486_vm *vm, struct rm *rm, const uint8_t *in, int n)
+{
+	uint8_t *p;
+
+	p = i486_h(&vm->m, rm->va);
+	if (p == NULL || (uint32_t)(rm->va - vm->m.vbase) + n > vm->m.size) {
+		vm->fault_va = rm->va;
+		return -1;
+	}
+	x_cpy(p, in, n);
+	return 0;
+}
+
+/* double -> int32 with the hardware's "integer indefinite" on overflow
+ * or NaN; trunc=true cuts toward zero (cvtt*), else round to nearest. */
+static uint32_t
+x_cvt2si(double t, int trunc)
+{
+
+	if (!(t > -2147483649.0 && t < 2147483648.0))
+		return 0x80000000u;
+	if (!trunc)
+		t = fp_round_nearest(t);
+	else if (t < 0)
+		t = -(double)(int64_t)(-t);
+	return (uint32_t)(int32_t)(int64_t)t;
+}
+
 int
 i486_run(struct i486_vm *vm, uint64_t max_steps)
 {
@@ -2499,6 +2601,304 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 					return I486_FAULT;
 				break;
 			}
+			/* ---- SSE / SSE2 (see x_rd/x_st notes; rep/sz hold
+			 * the mandatory prefix: F3/F2/66 -> prec 2/3/1) ---- */
+			case 0x10: case 0x11: case 0x12: case 0x13:
+			case 0x14: case 0x15:
+			case 0x28: case 0x29: case 0x2a: case 0x2c:
+			case 0x2d: case 0x2e: case 0x2f:
+			case 0x51: case 0x54: case 0x55: case 0x56:
+			case 0x57: case 0x58: case 0x59: case 0x5a:
+			case 0x5b: case 0x5c: case 0x5d: case 0x5e:
+			case 0x5f: case 0x6e: case 0x6f: case 0x7e:
+			case 0x7f: case 0xc6: case 0xd6: case 0xdb:
+			case 0xdf: case 0xeb: case 0xef:
+				if (decode_modrm(vm, &rm))
+					return I486_FAULT;
+				{
+					uint8_t a[16], *dst = vm->xmm[rm.reg];
+					int prec, nb, i;
+					prec = rep == 1 ? 2 : rep == 2 ? 3 :
+					    (sz == 2 ? 1 : 0);	/* ps pd ss sd */
+					nb = prec == 2 ? 4 : prec == 3 ? 8 : 16;
+					i = 0;
+
+					switch (op2) {
+					case 0x10: case 0x28:	/* load */
+						if (x_rd(vm, &rm, a, nb))
+							return I486_FAULT;
+						x_cpy(dst, a, nb);
+						break;
+					case 0x12:		/* movlps/lpd/ldup */
+						if (prec == 2) {
+							if (x_rd(vm, &rm, a, 4))
+								return I486_FAULT;
+							x_putf(dst, x_getf(a));
+							x_putf(dst + 4, x_getf(a));
+						} else {
+							if (x_rd(vm, &rm, a, 8))
+								return I486_FAULT;
+							x_cpy(dst, a, 8);
+						}
+						break;
+					case 0x11: case 0x29:	/* store */
+						if (x_st(vm, &rm, dst, nb))
+							return I486_FAULT;
+						break;
+					case 0x13:		/* store low 8 */
+						if (x_st(vm, &rm, dst, 8))
+							return I486_FAULT;
+						break;
+					case 0x14: case 0x15: {	/* unpck l/h */
+						uint8_t t[16];
+						const int lo[4] = { 0, 0, 2, 2 };
+						const int hi[4] = { 1, 1, 3, 3 };
+						const int *sel;
+						if (x_rd(vm, &rm, a, 16))
+							return I486_FAULT;
+						x_cpy(t, dst, 16);
+						if (prec == 1) {	/* pd: 8B lanes */
+							if (op2 == 0x14) {
+								x_cpy(dst, t, 8);
+								x_cpy(dst + 8, a, 8);
+							} else {
+								x_cpy(dst, a + 8, 8);
+								x_cpy(dst + 8, t + 8, 8);
+							}
+							break;
+						}
+						sel = op2 == 0x14 ? lo : hi;
+						for (i = 0; i < 4; i++)
+							x_cpy(dst + i * 4,
+							    ((i & 1) ? a : t) +
+							    sel[i] * 4, 4);
+						break;
+					}
+					case 0x54: case 0x55: case 0x56:
+					case 0x57: case 0xdb: case 0xdf:
+					case 0xeb: case 0xef:	/* 16B bitwise */
+						if (x_rd(vm, &rm, a, 16))
+							return I486_FAULT;
+						for (i = 0; i < 16; i++) {
+							switch (op2) {
+							case 0x54: case 0xdb:
+								dst[i] &= a[i];
+								break;
+							case 0x55: case 0xdf:
+								dst[i] = (uint8_t)~dst[i] & a[i];
+								break;
+							case 0x56: case 0xeb:
+								dst[i] |= a[i];
+								break;
+							default:
+								dst[i] ^= a[i];
+								break;
+							}
+						}
+						break;
+					case 0x51: case 0x58: case 0x59:
+					case 0x5c: case 0x5d: case 0x5e:
+					case 0x5f: {		/* lane arithmetic */
+						int nl = prec >= 2 ? 1 :
+						    prec == 1 ? 2 : 4;
+						if (x_rd(vm, &rm, a, nb))
+							return I486_FAULT;
+						for (i = 0; i < nl; i++) {
+							if (prec == 1 || prec == 3) {
+								double x = x_getd(dst + i * 8);
+								double y = x_getd(a + i * 8);
+								double r = 0;
+								switch (op2) {
+								case 0x58: r = x + y; break;
+								case 0x59: r = x * y; break;
+								case 0x5c: r = x - y; break;
+								case 0x5e: r = x / y; break;
+								case 0x51: r = fp_sqrt(x); break;
+								default:
+									r = op2 == 0x5d ?
+									    (x < y ? x : y) :
+									    (x > y ? x : y);
+									break;
+								}
+								x_putd(dst + i * 8, r);
+							} else {
+								float x = x_getf(dst + i * 4);
+								float y = x_getf(a + i * 4);
+								float r = 0;
+								switch (op2) {
+								case 0x58: r = x + y; break;
+								case 0x59: r = x * y; break;
+								case 0x5c: r = x - y; break;
+								case 0x5e: r = x / y; break;
+								case 0x51: r = (float)fp_sqrt((double)x); break;
+								default:
+									r = op2 == 0x5d ?
+									    (x < y ? x : y) :
+									    (x > y ? x : y);
+									break;
+								}
+								x_putf(dst + i * 4, r);
+							}
+						}
+						break;
+					}
+					case 0x5a:	/* ss<->sd, ps<->pd */
+						if (x_rd(vm, &rm, a, nb))
+							return I486_FAULT;
+						if (prec == 2)
+							x_putd(dst, (double)x_getf(a));
+						else if (prec == 3)
+							x_putf(dst, (float)x_getd(a));
+						else if (prec == 0) {	/* cvtps2pd */
+							x_putd(dst, (double)x_getf(a));
+							x_putd(dst + 8, (double)x_getf(a + 4));
+						} else {		/* cvtpd2ps */
+							x_putf(dst, (float)x_getd(a));
+							x_putf(dst + 4, (float)x_getd(a + 8));
+						}
+						break;
+					case 0x5b: {	/* cvtdq2ps / cvt(ps2dq|ttps2dq) */
+						if (x_rd(vm, &rm, a, 16))
+							return I486_FAULT;
+						if (rep == 0 && sz != 2) {
+							for (i = 0; i < 4; i++) {
+								int32_t q;
+								x_cpy((uint8_t *)&q, a + i * 4, 4);
+								x_putf(dst + i * 4, (float)q);
+							}
+						} else {
+							for (i = 0; i < 4; i++) {
+								uint32_t q = x_cvt2si(
+								    (double)x_getf(a + i * 4),
+								    rep == 1);
+								x_cpy(dst + i * 4,
+								    (const uint8_t *)&q, 4);
+							}
+						}
+						break;
+					}
+					case 0x2a:	/* cvtsi2ss/sd: int src */
+						if (rm_read(vm, &rm, 4, &v))
+							return I486_FAULT;
+						if (prec == 3 || prec == 1)
+							x_putd(dst, (double)(int32_t)v);
+						else
+							x_putf(dst, (float)(int32_t)v);
+						break;
+					case 0x2c: case 0x2d: {	/* cvt[sd|ss]2si */
+						double t;
+						if (x_rd(vm, &rm, a, nb))
+							return I486_FAULT;
+						t = (prec == 3 || prec == 1) ?
+						    x_getd(a) : (double)x_getf(a);
+						reg_w(vm, rm.reg, 4,
+						    x_cvt2si(t, op2 == 0x2c));
+						break;
+					}
+					case 0x2e: case 0x2f: {	/* (u)comis */
+						int un, lt, eq;
+						uint32_t f;
+						if (x_rd(vm, &rm, a, nb))
+							return I486_FAULT;
+						if (prec == 3 || prec == 1) {
+							double x = x_getd(dst);
+							double y = x_getd(a);
+							un = !(x == x) || !(y == y);
+							lt = x < y;
+							eq = x == y;
+						} else {
+							float x = x_getf(dst);
+							float y = x_getf(a);
+							un = !(x == x) || !(y == y);
+							lt = x < y;
+							eq = x == y;
+						}
+						f = s->eflags & ~(I486_CF | I486_ZF | I486_PF);
+						if (un)
+							f |= I486_CF | I486_ZF | I486_PF;
+						else if (lt)
+							f |= I486_CF;
+						else if (eq)
+							f |= I486_ZF;
+						s->eflags = f;
+						break;
+					}
+					case 0x6e:	/* movd/movq -> xmm */
+						if (rep == 1) {
+							if (x_rd(vm, &rm, a, 8))
+								return I486_FAULT;
+							x_cpy(dst, a, 8);
+							for (i = 8; i < 16; i++)
+								dst[i] = 0;
+						} else {
+							if (rm_read(vm, &rm, 4, &v))
+								return I486_FAULT;
+							x_cpy(dst, (const uint8_t *)&v, 4);
+							for (i = 4; i < 16; i++)
+								dst[i] = 0;
+						}
+						break;
+					case 0x7e:	/* movd xmm -> r/m32, F3 movq m64 */
+						if (rep == 1) {
+							if (x_st(vm, &rm, dst, 8))
+								return I486_FAULT;
+						} else {
+							uint32_t low = (uint32_t)dst[0] |
+							    ((uint32_t)dst[1] << 8) |
+							    ((uint32_t)dst[2] << 16) |
+							    ((uint32_t)dst[3] << 24);
+							if (rm_write(vm, &rm, 4, low))
+								return I486_FAULT;
+						}
+						break;
+					case 0x6f:	/* movdqa/movq load */
+					{
+						int m = sz == 2 ? 16 : 8;
+						if (x_rd(vm, &rm, a, m))
+							return I486_FAULT;
+						x_cpy(dst, a, m);
+						for (i = m; i < 16; i++)
+							dst[i] = 0;
+						break;
+					}
+					case 0x7f:	/* movdqa/movq store */
+						if (x_st(vm, &rm, dst, sz == 2 ? 16 : 8))
+							return I486_FAULT;
+						break;
+					case 0xd6:	/* movq xmm -> xmm/m64 */
+						if (rm.isreg) {
+							x_cpy(vm->xmm[rm.rmreg], dst, 8);
+							for (i = 8; i < 16; i++)
+								vm->xmm[rm.rmreg][i] = 0;
+						} else if (x_st(vm, &rm, dst, 8))
+							return I486_FAULT;
+						break;
+					case 0xc6: {	/* shufps / shufpd */
+						uint8_t t[16];
+						uint32_t ib;
+						if (fetch8(vm, &ib) ||
+						    x_rd(vm, &rm, a, 16))
+							return I486_FAULT;
+						x_cpy(t, dst, 16);
+						if (sz == 2) {	/* pd: 1 bit/lane */
+							x_cpy(dst, (ib & 1) ? t : a, 8);
+							x_cpy(dst + 8, (ib & 2) ? t + 8 : a + 8, 8);
+						} else {		/* ps: 2 bits/lane */
+							for (i = 0; i < 4; i++) {
+								int sel = (ib >> (2 * i)) & 3;
+								x_cpy(dst + i * 4,
+								    (sel < 2 ? a : t) +
+								    (sel & 1) * 4, 4);
+							}
+						}
+						break;
+					}
+					default:
+						vm->fault_va = 0xf0000000u | op2;
+						return I486_FAULT;	/* SSE form not modelled */
+					}
+				}
+				break;
 			default:
 				vm->fault_va = 0xf0000000u | op2;
 				return I486_FAULT;
