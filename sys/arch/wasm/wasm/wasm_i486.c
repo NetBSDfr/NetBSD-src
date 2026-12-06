@@ -1658,21 +1658,35 @@ wasm_i486_syscall(struct i486_vm *vm)
 			};
 			const char *sp = (const char *)(uintptr_t)args[0];
 			const char *q;
-			int a;
+			int k;
+			int dfd = -1;
 
-			for (a = 0; a < 3; a++)
-				if (strcmp(sp, stdalias[a]) == 0)
+			for (k = 0; k < 3; k++)
+				if (strcmp(sp, stdalias[k]) == 0) {
+					dfd = k;
 					break;
-			if (a == 3 && strncmp(sp, "/dev/fd/", 8) == 0) {
-				for (q = sp + 8, a = 0;
+				}
+			if (dfd < 0 && strncmp(sp, "/dev/fd/", 8) == 0) {
+				for (q = sp + 8, dfd = 0;
 				    *q >= '0' && *q <= '9'; q++)
-					a = a * 10 + (*q - '0');
+					dfd = dfd * 10 + (*q - '0');
 				if (q == sp + 8 || *q != '\0' ||
-				    a >= (1 << 20))
-					a = -1;
+				    dfd >= (1 << 20))
+					dfd = -1;
 			}
-			if (a >= 0) {
-				args[0] = (uint32_t)a;
+			if (dfd >= 0) {
+				/*
+				 * The no-match sentinel must stay negative:
+				 * when one variable served as both alias index
+				 * and target fd, a path matching nothing left 3
+				 * behind and every ENOENT stat became fstat(3) --
+				 * invisible while fd 3 is closed, but MAKEDEV
+				 * keeps `exec 3>&1' open on the console, so
+				 * missing files answered as its tty: pax saw
+				 * "./fd: type mismatch: specfile dir, tree
+				 * char" and aborted the MAKEDEV fd spec.
+				 */
+				args[0] = (uint32_t)dfd;
 				if (wasm_user_svc(SYS___fstat50,
 				    (int)(uintptr_t)args) == 0)
 					rv = 0;
