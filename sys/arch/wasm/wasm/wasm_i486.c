@@ -108,18 +108,18 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <arch/wasm/wasm/emul_i486.h>
 
 /* Per-process guest region (text+data+bss + brk reserve + the
- * anonymous-mmap/stack arena up to the top).  28 MB sized the kernel
- * arena for "a shell plus a pipeline" (see pmap_bootstrap): at 28 MB only
- * ~3 regions fit in the ~210 MB kmem carve-out of the 320 MB arena, so a
- * second shell or tmux (server + client + a shell per pane + commands)
- * exhausted it and fork returned ENOMEM.  20 MB keeps ~13 MB of arena
- * above the loaded image -- enough for the dynamic i386 binaries in the
- * demo (ksh, coreutils) to run libc startup and mmap a UTF-8 LC_CTYPE
- * locale -- and leaves room for more concurrent processes.  Trade-off: a
- * guest that genuinely needs >20 MB of address space (e.g. the tmux
- * server, which mmaps the 2 MB terminfo.cdb on top of six library spans)
- * would now fail to allocate. */
-#define	I486_REGION_SIZE	(32u << 20)
+ * anonymous-mmap/stack arena up to the top).  NetBSD's libc malloc is
+ * mmap-based, so a dynamic guest grows almost entirely through anonymous
+ * mmap, not brk; the brk reserve is kept small and the region is sized for
+ * the guest's anonymous-mmap peak (anon arena = region - image -
+ * brk_reserve - 2 MB stack guard).  vim 9 measures a ~43 MB anon peak, so
+ * 64 MB leaves ~54 MB of arena for it with headroom.  The region lives in
+ * the kmem carve-out -- three quarters of the 1472 MB kernel arena (see
+ * pmap_bootstrap, ~1 GB) -- so even at 64 MB many processes coexist
+ * (init + login + a tmux server + client + a shell per pane + commands).
+ * A guest needing more address space than the arena can be served by
+ * raising this, at the cost of one more image-sized memcpy per fork. */
+#define	I486_REGION_SIZE	(64u << 20)
 #define	I486_GUEST_BASE		0x08048000u	/* TEXTBASE, ld(1) i386 */
 #define	I486_BRK_RESERVE	(2u << 20)
 #define	I486_TLS_MAX		4096
