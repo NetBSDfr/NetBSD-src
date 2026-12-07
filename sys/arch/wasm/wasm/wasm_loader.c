@@ -391,6 +391,9 @@ wasm_loader_run(void)
 #define	WASM_CBLOCK_POLL	5	/* poll()/pty-read: no events yet */
 #define	WASM_CBLOCK_TIME	6	/* nanosleep: runnable at the deadline */
 #define	WASM_CBLOCK_KEVENT	7	/* kevent: events, input, or timeout */
+#define	WASM_CBLOCK_STOP	8	/* SIGTSTP/SIGSTOP job stop: runnable again
+					 * only on SIGCONT (or a default-terminating
+					 * signal that must kill it) */
 #define	WASM_PSELECT_MAXFD	128	/* pselect fd cap (one pollfd per fd) */
 
 int	wasm_console_has_input(void);	/* nullcons_subr.c: line in input ring */
@@ -427,6 +430,17 @@ struct wasm_child {
 	int		c_exitcode;
 	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
 	int		c_termsig;	/* signal it died from (wait status) */
+	int		c_stopsig;	/* signal it stopped from (W_STOPCODE) */
+	int		c_stop_reported;	/* a WUNTRACED wait already reported this
+					 * stop: report each stop event once, so a
+					 * later death still yields its own, second
+					 * status (never coalesced with the stop) */
+	int		c_wait_wuntrace;	/* this child blocked in a job-control
+					 * wait (wait6 WUNTRACED, or sigsuspend
+					 * awaiting a job): the CBLOCK_CHILD gate
+					 * must also wake it when a child stops, not
+					 * only when one exits -- else a ^Z'd fg job
+					 * never returns the prompt.  0 = exit-only */
 	int		c_rv;		/* _start return value */
 	void		*c_i486;	/* i486 guest task, NULL for wasm */
 	struct wasm_start_info c_si;
@@ -729,6 +743,19 @@ wasm_child_spawn(const char *path, char *const *uargv)
 	c->c_running = 0;
 	c->c_exited = 0;
 	c->c_exitcode = 0;
+	/*
+	 * Reset all transient signal/stop state: a reused slot must not
+	 * inherit a stale SIGTERM request, death signal, stop signal, or
+	 * "stop already reported" flag from the previous occupant, or the
+	 * new child would die, stop, or skip its WUNTRACED report at once.
+	 */
+	c->c_sigterm = 0;
+	c->c_termsig = 0;
+	c->c_stopsig = 0;
+	c->c_stop_reported = 0;
+	c->c_block = 0;
+	c->c_block_reason = WASM_CBLOCK_NONE;
+	c->c_wait_wuntrace = 0;
 	c->c_rv = 0;
 
 	vput(vp);
@@ -856,6 +883,19 @@ wasm_i486_fork(struct i486_vm *vm)
 	c->c_running = 0;
 	c->c_exited = 0;
 	c->c_exitcode = 0;
+	/*
+	 * Reset all transient signal/stop state: a reused slot must not
+	 * inherit a stale SIGTERM request, death signal, stop signal, or
+	 * "stop already reported" flag from the previous occupant, or the
+	 * new child would die, stop, or skip its WUNTRACED report at once.
+	 */
+	c->c_sigterm = 0;
+	c->c_termsig = 0;
+	c->c_stopsig = 0;
+	c->c_stop_reported = 0;
+	c->c_block = 0;
+	c->c_block_reason = WASM_CBLOCK_NONE;
+	c->c_wait_wuntrace = 0;
 	c->c_rv = 0;
 	return (int)p2->p_pid;
 }
@@ -1187,33 +1227,134 @@ wasm_child_has_exited(pid_t pid)
 }
 
 /*
- * Is a native tty-signal (SIGINT/SIGQUIT) pending on this child's proc that
- * the boundary drain (wasm_child_native_intr) would act on right now?  tty.c's
- * ISIG posts process-directed via pgrp2signal, so it lands in p_sigpend (the
- * synthetic, never-scheduled LWP keeps l_sigpend empty); a signal the guest
- * masked in l_sigmask is not actionable and must NOT wake the child, or the
- * pump would spin on it every cycle.  This is only a *scheduling* predicate: it
- * must not consume -- the drain does, at the syscall boundary.  Without it a
- * TIME/POLL/KEVENT-blocked child (the foreground `sleep`, a `wait`, the console
- * reader) would never be rescheduled to reach that boundary, so a tmux pane's
- * ^C would sit pending until the sleep's own deadline made it runnable.
+ * wasm_child_stop_pending: a live child of ``pid`` that has stopped and whose
+ * WUNTRACED stop status has not yet been reported.  A shell blocked in a
+ * job-control wait must wake for this -- not only for an exit -- or a ^Z'd
+ * foreground job would leave the shell parked in CBLOCK_CHILD and the prompt
+ * would never return.  Level-triggered, so the CBLOCK_CHILD gate only reads it
+ * when the waiter actually requested WUNTRACED (c_wait_wuntrace): a waiter that
+ * does not would otherwise be woken every cycle on a stop it ignores (spin).
  */
 static int
-wasm_native_intr_ready(struct proc *p)
+wasm_child_stop_pending(pid_t pid)
 {
-	int sig = 0;
+	int i;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		struct wasm_child *c = &wasm_children[i];
+		if (c->c_proc != NULL && !c->c_exited && c->c_parent == pid &&
+		    c->c_block && c->c_block_reason == WASM_CBLOCK_STOP &&
+		    !c->c_stop_reported)
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * The native tty/kill signals the epoch model routes through the p_sigpend ->
+ * boundary-drain path: the tty ISIG set (SIGINT/SIGQUIT/SIGTSTP) plus the
+ * kill-reachable job-control set (SIGSTOP/SIGCONT) and the common terminate
+ * ones (SIGTERM/SIGHUP).  This is the ONE list -- the runnable gate
+ * (wasm_native_child_intr), the boundary drain (wasm_child_native_intr), and
+ * the kill post all iterate it.  Keep them in lockstep: a signal handled in
+ * the drain but missing from the gate never reaches the drain, because a
+ * TIME/POLL/KEVENT-blocked child is not rescheduled to hit its syscall
+ * boundary -- that exact drift made ^C flaky, and ^Z would repeat it.
+ *
+ * SIGCONT and SIGSTOP can be neither caught, blocked, nor ignored, so they are
+ * always actionable regardless of l_sigmask or disposition.
+ *
+ * ASYMMETRY -- do not "simplify" this in slice 3: the GATE reads ONLY
+ * c->c_proc->p_sigpend, never the host LWP's l_sigpend.  There is ONE shared
+ * host LWP that runs every guest slice (its l_proc is repointed per slice), so
+ * its l_sigpend is global; consulting it here would wake the WRONG child.  The
+ * DRAIN runs in the child's own context (curlwp IS that child), so it checks
+ * l_sigpend first then p_sigpend, mirroring issignal's l-first-then-p.  tty
+ * ISIG is process-directed (pgrp2signal -> p_sigpend), so p is the live source
+ * today; the drain's l-first stage is free insurance for future lwp-directed
+ * paths (pthread_kill, rt signals).
+ */
+static const int wasm_native_sigs[] = {
+	SIGINT, SIGQUIT, SIGTSTP, SIGSTOP, SIGCONT, SIGTERM, SIGHUP
+};
+
+/*
+ * What the guest's disposition should do with a native signal.  disp is the
+ * guest's raw vm->sig_handler[sig] (0 DFL, 1 IGN, >1 handler); "stopped" tells
+ * us the child is in a job stop, where POSIX holds a caught/ignored signal (and
+ * a redundant stop) until it resumes, while a default-terminating signal still
+ * kills it (producing the SECOND wait status a shell waits for).  Masking is
+ * the caller's job (SIGCONT/SIGSTOP are unblockable so they are never masked).
+ */
+static int
+wasm_native_decide(int sig, uint32_t disp, int stopped)
+{
+	if (sig == SIGCONT)
+		return WASM_SIGINT_RESUME;	/* always resumes, even under IGN */
+	if (sig == SIGSTOP)
+		return WASM_SIGINT_STOP;	/* uncatchable: always stops */
+	if (stopped) {
+		/* Only a default kill terminates a stopped child now; anything
+		 * else (caught, ignored, or another stop) stays pending until
+		 * SIGCONT resumes it. */
+		if (disp == 0 && (sig == SIGINT || sig == SIGQUIT ||
+		    sig == SIGTERM || sig == SIGHUP))
+			return WASM_SIGINT_KILL;
+		return WASM_SIGINT_NONE;
+	}
+	switch (sig) {
+	case SIGTSTP:
+		if (disp == 1)
+			return WASM_SIGINT_IGNORE;	/* ^Z disabled */
+		if (disp > 1)
+			return WASM_SIGINT_HANDLER;
+		return WASM_SIGINT_STOP;		/* SIG_DFL: stop */
+	case SIGINT: case SIGQUIT: case SIGTERM: case SIGHUP:
+		if (disp == 1)
+			return WASM_SIGINT_IGNORE;
+		if (disp > 1)
+			return WASM_SIGINT_HANDLER;
+		return WASM_SIGINT_KILL;
+	}
+	return WASM_SIGINT_NONE;
+}
+
+/*
+ * Runnable-gate predicate: does this (blocked or stopped) child have a native
+ * signal pending that it would act on now, so the pump must reschedule it to
+ * reach its syscall boundary (where the drain consumes and applies it)?  Reads
+ * only p_sigpend (see the asymmetry note above) and never consumes.  A signal
+ * that is masked, or is held-until-resume by a job stop, returns 0 so the pump
+ * does not spin on it.
+ */
+static int
+wasm_native_child_intr(struct wasm_child *c)
+{
+	struct proc *p = c->c_proc;
+	int stopped = (c->c_block && c->c_block_reason == WASM_CBLOCK_STOP);
+	size_t i;
 
 	if (p == NULL)
 		return 0;
 	mutex_enter(p->p_lock);
-	if (sigismember(&p->p_sigpend.sp_set, SIGINT))
-		sig = SIGINT;
-	else if (sigismember(&p->p_sigpend.sp_set, SIGQUIT))
-		sig = SIGQUIT;
-	if (sig != 0 && sigismember(&curlwp->l_sigmask, sig))
-		sig = 0;			/* masked: leave pending, no wake */
+	for (i = 0; i < __arraycount(wasm_native_sigs); i++) {
+		int sig = wasm_native_sigs[i];
+		uint32_t disp;
+
+		if (!sigismember(&p->p_sigpend.sp_set, sig))
+			continue;
+		if (sig != SIGCONT && sig != SIGSTOP &&
+		    sigismember(&curlwp->l_sigmask, sig))
+			continue;		/* masked: deferred, don't wake */
+		disp = (c->c_i486 != NULL) ?
+		    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[sig] : 0;
+		if (wasm_native_decide(sig, disp, stopped) != WASM_SIGINT_NONE) {
+			mutex_exit(p->p_lock);
+			return 1;
+		}
+	}
 	mutex_exit(p->p_lock);
-	return sig;
+	return 0;
 }
 
 int	wasm_child_runnable(int32_t);
@@ -1235,14 +1376,27 @@ wasm_child_runnable(int32_t idx)
 	 * concurrency mode; the single-threaded base demo never blocks here.
 	 */
 	if (c->c_block && wasm_concurrency) {
-		if (c->c_sigterm || wasm_native_intr_ready(c->c_proc))
+		if (c->c_sigterm || wasm_native_child_intr(c))
 			return 1;	/* Ctrl-C pending (console flag or native
-					 * tty signal): run it so it dies / acts */
+					 * tty/kill signal): run it so it acts */
 		switch (c->c_block_reason) {
 		case WASM_CBLOCK_CONSOLE:
 			return wasm_console_has_input();
+		case WASM_CBLOCK_STOP:
+			/* Stopped: wasm_native_child_intr() above already checked
+			 * for a SIGCONT to resume or a default-terminating signal
+			 * to kill; none is pending, so it stays stopped. */
+			return 0;
 		case WASM_CBLOCK_CHILD:
-			return wasm_child_has_exited(c->c_proc->p_pid);
+			if (wasm_child_has_exited(c->c_proc->p_pid))
+				return 1;
+			/* A job-control waiter (fg job in sigsuspend, or wait6 with
+			 * WUNTRACED) also wakes when a child stops, so ^Z returns the
+			 * prompt; the wait service then reports W_STOPCODE once. */
+			if (c->c_wait_wuntrace &&
+			    wasm_child_stop_pending(c->c_proc->p_pid))
+				return 1;
+			return 0;
 		case WASM_CBLOCK_TIME: {
 			struct timespec ts;
 			/* The guest clock advances only at syscall entry;
@@ -1502,6 +1656,10 @@ wasm_sigsuspend_block(void)
 		return 0;
 	wasm_children[wasm_current_child].c_block = 1;
 	wasm_children[wasm_current_child].c_block_reason = WASM_CBLOCK_CHILD;
+	/* c_wait_wuntrace stays 0 here on purpose: a sigsuspend'ing shell has no
+	 * async SIGCHLD handler wired yet (slice 3), so waking it on a child stop
+	 * would re-enter sigsuspend without clearing the pending stop and spin.
+	 * The foreground ^Z prompt-return is served by the wait6(WUNTRACED) path. */
 	return 1;
 }
 
@@ -1658,25 +1816,23 @@ wasm_child_sigterm_check(void)
 }
 
 /*
- * Drain a native signal the tty line discipline posted to the running child.
+ * Drain a native signal a tty ISIG or a kill(2) posted to the running child.
  *
- * A tmux pane's console is in raw mode, so nullcons never calls wasm_fg_intr
- * for it: the ^C/^Z bytes reach the pane pty, where tty.c's ISIG fires
- * ttysignal -> pgrp2signal, which posts a *native* SIGINT/SIGQUIT to the
- * emul_i486 proc.  Nothing here read that native set before, so it sat
- * pending forever and ^C looked dead inside tmux (see console_input_cit).  The
- * console path (wasm_child_sigterm_check) covers only the cooked-console
- * c_sigterm flag; this covers the tty-posted case.
+ * A tmux pane's console is raw, so nullcons never calls wasm_fg_intr for it:
+ * the ^C/^Z bytes reach the pane pty, where tty.c's ISIG fires ttysignal ->
+ * pgrp2signal, posting a *native* signal to the emul_i486 proc; kill(2) posts
+ * the same way (see wasm_child_post_sig).  Nothing read that native set before,
+ * so signals sat pending forever.  The console path (wasm_child_sigterm_check)
+ * covers only the cooked-console c_sigterm flag; this covers the native case.
  *
- * The disposition is the guest's own vm->sig_handler[] -- NOT the kernel's
- * l_sigactions, which the sigaction shim never populates (so issignal would
- * mis-decide a handler as SIG_DFL).  Honour it exactly like the console path:
- * a handler is delivered, SIG_IGN dropped, SIG_DFL dies (c_termsig => the
- * parent's wait reports WIFSIGNALED).  A signal the guest masked in l_sigmask
- * is left pending and re-taken on the next boundary (an unblock is itself a
- * syscall).  SIGTSTP (job stop) is deliberately absent: it needs scheduler
- * stop-state (slice 2), not a death.  LW_PENDSIG bookkeeping (issignal clears
- * it) is deferred to slice 3 -- inert under this cooperative scheduler today.
+ * We take the first actionable signal pending in l_sigpend, then p_sigpend
+ * (l-first mirrors issignal; curlwp IS this child here), honouring the guest's
+ * own vm->sig_handler[] disposition via wasm_native_decide.  For a job STOP we
+ * park the child in WASM_CBLOCK_STOP (the pump keeps it out until SIGCONT or a
+ * default-terminating signal); SIGCONT on an already-resumed child just drops
+ * any stale pending stop and carries on.  A masked signal is left pending and
+ * re-taken on the next boundary.  LW_PENDSIG bookkeeping is deferred to slice 3
+ * (inert under this cooperative scheduler).
  */
 int
 wasm_child_native_intr(int *signo)
@@ -1684,9 +1840,9 @@ wasm_child_native_intr(int *signo)
 	struct wasm_child *c;
 	struct lwp *l = curlwp;
 	struct proc *p = l->l_proc;
-	sigpend_t *sp = NULL;
 	ksiginfo_t ksi;
-	int sig = 0;
+	size_t i;
+	int stopped;
 
 	*signo = 0;
 	if (wasm_current_child < 0)
@@ -1694,42 +1850,62 @@ wasm_child_native_intr(int *signo)
 	c = &wasm_children[wasm_current_child];
 	if (c->c_exited)
 		return WASM_SIGINT_NONE;
+	stopped = (c->c_block && c->c_block_reason == WASM_CBLOCK_STOP);
 
 	mutex_enter(p->p_lock);
-	if (sigismember(&l->l_sigpend.sp_set, SIGINT)) {
-		sp = &l->l_sigpend;
-		sig = SIGINT;
-	} else if (sigismember(&p->p_sigpend.sp_set, SIGINT)) {
-		sp = &p->p_sigpend;
-		sig = SIGINT;
-	} else if (sigismember(&l->l_sigpend.sp_set, SIGQUIT)) {
-		sp = &l->l_sigpend;
-		sig = SIGQUIT;
-	} else if (sigismember(&p->p_sigpend.sp_set, SIGQUIT)) {
-		sp = &p->p_sigpend;
-		sig = SIGQUIT;
-	}
-	if (sig != 0 && sigismember(&l->l_sigmask, sig)) {
-		mutex_exit(p->p_lock);	/* masked: leave pending, retry later */
-		return WASM_SIGINT_NONE;
-	}
-	if (sig != 0)
-		(void)sigget(sp, &ksi, sig, NULL);	/* consume; owns ksiginfo */
-	mutex_exit(p->p_lock);
-	if (sig == 0)
-		return WASM_SIGINT_NONE;
+	for (i = 0; i < __arraycount(wasm_native_sigs); i++) {
+		int sig = wasm_native_sigs[i];
+		sigpend_t *sp;
+		uint32_t disp;
+		int action;
 
-	*signo = sig;
-	switch (c->c_i486 != NULL ?
-	    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[sig] : 0) {
-	case 0:
-		c->c_termsig = sig;		/* SIG_DFL: die */
-		return WASM_SIGINT_KILL;
-	case 1:
-		return WASM_SIGINT_IGNORE;	/* SIG_IGN: drop */
-	default:
-		return WASM_SIGINT_HANDLER;	/* deliver guest handler */
+		if (sigismember(&l->l_sigpend.sp_set, sig))
+			sp = &l->l_sigpend;
+		else if (sigismember(&p->p_sigpend.sp_set, sig))
+			sp = &p->p_sigpend;
+		else
+			continue;
+		if (sig != SIGCONT && sig != SIGSTOP &&
+		    sigismember(&l->l_sigmask, sig))
+			continue;		/* masked: defer to next boundary */
+		disp = (c->c_i486 != NULL) ?
+		    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[sig] : 0;
+		action = wasm_native_decide(sig, disp, stopped);
+		if (action == WASM_SIGINT_NONE)
+			continue;		/* e.g. held-until-resume: not now */
+		(void)sigget(sp, &ksi, sig, NULL);	/* consume; owns ksiginfo */
+		/* A resume discards any stop still queued (mirror kpsignal2). */
+		if (sig == SIGCONT) {
+			sigdelset(&l->l_sigpend.sp_set, SIGTSTP);
+			sigdelset(&l->l_sigpend.sp_set, SIGSTOP);
+			sigdelset(&p->p_sigpend.sp_set, SIGTSTP);
+			sigdelset(&p->p_sigpend.sp_set, SIGSTOP);
+		}
+		mutex_exit(p->p_lock);
+
+		*signo = sig;
+		switch (action) {
+		case WASM_SIGINT_KILL:
+			c->c_termsig = sig;
+			return WASM_SIGINT_KILL;
+		case WASM_SIGINT_STOP:
+			c->c_block = 1;
+			c->c_block_reason = WASM_CBLOCK_STOP;
+			c->c_stopsig = sig;
+			c->c_stop_reported = 0;
+			return WASM_SIGINT_STOP;
+		case WASM_SIGINT_IGNORE:
+		case WASM_SIGINT_RESUME:
+			/* A resumed child with a SIGCONT handler still runs it. */
+			if (action == WASM_SIGINT_RESUME && disp > 1)
+				return WASM_SIGINT_HANDLER;
+			return WASM_SIGINT_IGNORE;
+		default:			/* HANDLER */
+			return WASM_SIGINT_HANDLER;
+		}
 	}
+	mutex_exit(p->p_lock);
+	return WASM_SIGINT_NONE;
 }
 
 /*
@@ -1749,7 +1925,7 @@ wasm_child_wait(idtype_t idtype, id_t id, int options, int *status,
 	if (idtype != P_ALL && idtype != P_PID)
 		return EOPNOTSUPP;
 	for (;;) {
-		int live = 0, got = -1;
+		int live = 0, got = -1, report_stop = 0;
 		for (int i = 0; i < WASM_CHILD_MAX; i++) {
 			c = &wasm_children[i];
 			if (c->c_proc == NULL)
@@ -1760,6 +1936,18 @@ wasm_child_wait(idtype_t idtype, id_t id, int options, int *status,
 			if (idtype == P_PID &&
 			    (pid_t)id != c->c_proc->p_pid)
 				continue;
+			/*
+			 * A job stop is reported once (WUNTRACED), separately
+			 * from the child's eventual death: the child stays
+			 * stopped and unreaped, so a later kill of it yields a
+			 * second, WIFSIGNALED status -- never coalesced.
+			 */
+			if (c->c_block && c->c_block_reason == WASM_CBLOCK_STOP &&
+			    !c->c_stop_reported && (options & WUNTRACED)) {
+				got = i;
+				report_stop = 1;
+				break;
+			}
 			if (!c->c_exited) {
 				live++;
 				continue;
@@ -1769,6 +1957,13 @@ wasm_child_wait(idtype_t idtype, id_t id, int options, int *status,
 		}
 		if (got >= 0) {
 			c = &wasm_children[got];
+			if (report_stop) {
+				if (status != NULL)
+					*status = (int)W_STOPCODE(c->c_stopsig);
+				*rvp = c->c_proc->p_pid;
+				c->c_stop_reported = 1;	/* report each stop once */
+				return 0;			/* leave it stopped */
+			}
 			if (status != NULL)
 				*status = c->c_termsig != 0 ?
 				    (int)c->c_termsig :	/* WIFSIGNALED */
@@ -1812,12 +2007,73 @@ wasm_child_wait(idtype_t idtype, id_t id, int options, int *status,
 			wasm_children[wasm_current_child].c_block = 1;
 			wasm_children[wasm_current_child].c_block_reason =
 			    WASM_CBLOCK_CHILD;
+			wasm_children[wasm_current_child].c_wait_wuntrace =
+			    (options & WUNTRACED) != 0;
 			return WASM_BLOCK;
 		}
 		if (wasm_jspi == 0)
 			return EWOULDBLOCK;
 		wasm_host_wait(WASM_WAIT_CHILD);
 	}
+}
+
+/*
+ * wasm_child_post_sig: post a native signal to a guest kill(2) target by
+ * marking it pending on the child(ren) the pump will reschedule
+ * (wasm_native_child_intr) so each reaches its syscall boundary, where
+ * wasm_child_native_intr applies the disposition.  This is the guest's only
+ * signal-posting path (bash's `kill`, `fg`/`bg` -> SIGCONT, ^Z from the tty is a
+ * separate ISIG path that lands the same way).  No decision here: posting and
+ * delivery are deliberately split so the disposition logic stays in one place
+ * (the drain), per the lockstep invariant.  kill(2) pid semantics: >0 one proc,
+ * 0 and <-1 the target process group, -1 every proc.  Signals outside the
+ * routable set are accepted but not delivered (slice 3 generalises this).  A
+ * SIGCONT drops the target's pending stop signals first, as kpsignal2 does, so
+ * a stop queued just before the CONT cannot re-stop the job right after resume.
+ */
+int
+wasm_child_post_sig(pid_t pid, int sig)
+{
+	struct proc *self = curlwp->l_proc;
+	int i, matched = 0;
+
+	if (sig == 0)
+		return 0;			/* signal 0: error checks only */
+	if (sig < 0 || sig >= 32)
+		return EINVAL;
+	if (sig != SIGINT && sig != SIGQUIT && sig != SIGTSTP &&
+	    sig != SIGSTOP && sig != SIGCONT && sig != SIGTERM && sig != SIGHUP)
+		return 0;			/* accepted, not routable yet */
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		struct wasm_child *c = &wasm_children[i];
+		struct proc *p = c->c_proc;
+		int hit;
+
+		if (p == NULL || c->c_exited)
+			continue;
+		if (pid > 0)
+			hit = (p->p_pid == pid);
+		else if (pid == 0)
+			hit = (p->p_pgrp != NULL && self->p_pgrp != NULL &&
+			    p->p_pgrp->pg_id == self->p_pgrp->pg_id);
+		else if (pid == -1)
+			hit = 1;
+		else
+			hit = (p->p_pgrp != NULL &&
+			    p->p_pgrp->pg_id == (pid_t)(-pid));
+		if (!hit)
+			continue;
+		matched = 1;
+		mutex_enter(p->p_lock);
+		if (sig == SIGCONT) {
+			sigdelset(&p->p_sigpend.sp_set, SIGTSTP);
+			sigdelset(&p->p_sigpend.sp_set, SIGSTOP);
+		}
+		sigaddset(&p->p_sigpend.sp_set, sig);
+		mutex_exit(p->p_lock);
+	}
+	return matched ? 0 : ESRCH;
 }
 
 /*
@@ -2711,9 +2967,11 @@ wasm_user_svc(int nr, int argp)
 	case SYS___fstatvfs190:
 		error = sys___fstatvfs190(l, uap, &rv);
 		break;
-	case SYS_kill:
-		error = 0;	/* no guest signal delivery yet */
+	case SYS_kill: {
+		const struct sys_kill_args *ka = uap;
+		error = wasm_child_post_sig(SCARG(ka, pid), SCARG(ka, signum));
 		break;
+	}
 	case SYS_dup:
 		error = sys_dup(l, uap, &rv);
 		break;

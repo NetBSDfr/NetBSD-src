@@ -97,12 +97,19 @@ struct i486_state {
 #define	WASM_SIGINT_KILL	1	/* SIG_DFL: terminate with SIGINT */
 #define	WASM_SIGINT_IGNORE	2	/* SIG_IGN: drop it, resume syscall */
 #define	WASM_SIGINT_HANDLER	3	/* real handler: deliver it now */
+#define	WASM_SIGINT_STOP	4	/* SIGTSTP/SIGSTOP default: job stop */
+#define	WASM_SIGINT_RESUME	5	/* SIGCONT: resume a stopped child */
 
 int	wasm_child_native_intr(int *);	/* wasm_loader.c: drain a native
-					 * SIGINT/SIGQUIT posted to the running
-					 * child by the tty layer (a pty/tmux
-					 * pane's only ^C route); *signo returns
-					 * the signal for the caller to deliver */
+					 * tty/kill signal (SIGINT/SIGQUIT/
+					 * SIGTSTP/SIGSTOP/SIGCONT/SIGTERM/
+					 * SIGHUP) posted to the running child;
+					 * returns the disposition action and
+					 * *signo the signal to deliver */
+int	wasm_child_post_sig(pid_t, int);	/* wasm_loader.c: post a native signal
+						 * to a kill(2)/_lwp_kill target
+						 * (mark it pending on p_sigpend);
+						 * returns 0 or an errno */
 
 struct i486_vm {
 	struct i486_state s;

@@ -146,6 +146,7 @@ extern int wasm_in_child_slice(void);
 extern int wasm_sigsuspend_block(void);
 extern int wasm_sleep_block(uint64_t);
 extern int wasm_child_spawn(const char *, char *const *);
+extern int wasm_child_post_sig(pid_t, int);
 extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
 extern void wasm_clock_tick(void);
@@ -1043,17 +1044,32 @@ wasm_i486_syscall(struct i486_vm *vm)
 	}
 
 	/*
-	 * A native SIGINT/SIGQUIT the tty line discipline posted to this task
-	 * (a tmux pane's ^C route -- the console path above cannot reach it
-	 * because tmux keeps the console raw).  Honour the guest disposition
-	 * exactly as the console SIGINT does.  A no-op on the cooked console,
-	 * where no native tty signal is generated.
+	 * A native signal (SIGINT/SIGQUIT/SIGTSTP/SIGSTOP/SIGCONT/SIGTERM/
+	 * SIGHUP) that the tty ISIG or a kill(2) posted to this task -- the
+	 * tmux pane's ^C/^Z route, since tmux keeps the console raw and the
+	 * cooked-console path above cannot reach it.  wasm_child_native_intr
+	 * already applied the disposition and set any job-stop state; act on
+	 * the result.  A no-op on the cooked console, where no native signal is
+	 * generated.
 	 */
 	{
 		int nsig;
 
 		switch (wasm_child_native_intr(&nsig)) {
 		case WASM_SIGINT_KILL:
+			vm->stop = 1;
+			return;
+		case WASM_SIGINT_STOP:
+			/*
+			 * The child is now parked in WASM_CBLOCK_STOP (set by
+			 * the drain): the pump will not reschedule it until a
+			 * SIGCONT resumes it or a default-terminating signal
+			 * kills it.  Rewind over the int $0x80 so the syscall it
+			 * was making (e.g. a foreground sleep's nanosleep) is
+			 * re-run on resume, exactly as an interrupted syscall
+			 * restarts after the job is continued.
+			 */
+			vm->s.eip -= 2;
 			vm->stop = 1;
 			return;
 		case WASM_SIGINT_HANDLER:
@@ -1220,10 +1236,22 @@ wasm_i486_syscall(struct i486_vm *vm)
 	case SYS___sigaltstack14: case SYS_getcontext:
 	case SYS_setcontext:
 	case SYS____lwp_park60: case SYS_compat_50__lwp_park:
-	case SYS__lwp_kill: case SYS_sysarch:
+	case SYS_sysarch:
 	case SYS__lwp_unpark_all:
 		wasm_i486_ret(vm, 0);
 		return;
+	case SYS__lwp_kill: {
+		/* Single-LWP-per-proc model: the target tid == the proc pid,
+		 * so _lwp_kill posts like kill(2) via the same helper. */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		int e;
+
+		if (w == NULL)
+			goto efault;
+		e = wasm_child_post_sig((pid_t)(int32_t)w[0], (int)(int32_t)w[1]);
+		wasm_i486_ret(vm, e != 0 ? -e : 0);
+		return;
+	}
 	case SYS___sigaction_sigtramp: {
 		/*
 		 * sigaction(sig, act, oact, tramp, tramp_size): record the
