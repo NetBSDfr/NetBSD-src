@@ -1811,6 +1811,92 @@ wasm_poll_slice(struct lwp *l, struct sys_poll_args *la, int to,
 }
 
 /*
+ * wasm_fdset_poll: the fd_set<->pollfd translation shared by __pselect50
+ * and __select50.  Scans the (pointer-translated) guest readiness sets,
+ * waits through wasm_poll_slice, then rewrites each set to keep only the
+ * ready fds and reports the count in *rvp.  `to` is the relative timeout
+ * in ms (see wasm_poll_slice; -1 waits forever).  Returns WASM_BLOCK /
+ * WASM_SIGDELIVERED for the caller to pass straight back to the
+ * dispatcher, an errno, or 0 with *rvp set.
+ */
+static int
+wasm_fdset_poll(struct lwp *l, fd_set *in, fd_set *ou, fd_set *ex,
+    int nd, int to, register_t *rvp)
+{
+	struct sys_poll_args la;
+	struct pollfd pf[WASM_PSELECT_MAXFD];
+	register_t rv = 0;
+	int nfd = 0, i, error;
+
+	if (nd < 0 || nd > WASM_PSELECT_MAXFD * 32)
+		return EINVAL;
+	for (i = 0; i < nd && nfd < WASM_PSELECT_MAXFD; i++) {
+		short ev = 0;
+
+		if (in != NULL && FD_ISSET(i, in))
+			ev |= POLLIN;
+		if (ou != NULL && FD_ISSET(i, ou))
+			ev |= POLLOUT;
+		if (ex != NULL && FD_ISSET(i, ex))
+			ev |= POLLPRI;
+		if (ev == 0)
+			continue;
+		pf[nfd].fd = i;
+		pf[nfd].events = ev;
+		pf[nfd].revents = 0;
+		nfd++;
+	}
+	SCARG(&la, fds) = pf;
+	SCARG(&la, nfds) = nfd;
+	error = wasm_poll_slice(l, &la, to, &rv);
+	if (error == WASM_BLOCK || error == WASM_SIGDELIVERED)
+		return error;
+	if (error == 0 && rv > 0) {
+		int w, n = 0;
+
+		for (w = 0; w * __NFDBITS < nd; w++) {
+			fd_mask kr = 0, kw = 0, ke = 0;
+
+			for (i = 0; i < nfd; i++) {
+				fd_mask bit;
+				short re = pf[i].revents;
+
+				if (re == 0 ||
+				    (pf[i].fd / __NFDBITS) != w)
+					continue;
+				bit = (fd_mask)1 <<
+				    (pf[i].fd % __NFDBITS);
+				if (in != NULL && (re & (POLLIN |
+				    POLLERR | POLLHUP |
+				    POLLNVAL)) != 0) {
+					kr |= bit;
+					n++;
+				}
+				if (ou != NULL && (re & (POLLOUT |
+				    POLLERR | POLLHUP)) != 0) {
+					kw |= bit;
+					n++;
+				}
+				if (ex != NULL && (re & (POLLPRI |
+				    POLLERR | POLLHUP)) != 0) {
+					ke |= bit;
+					n++;
+				}
+			}
+			if (in != NULL)
+				in->fds_bits[w] &= kr;
+			if (ou != NULL)
+				ou->fds_bits[w] &= kw;
+			if (ex != NULL)
+				ex->fds_bits[w] &= ke;
+		}
+		rv = n;
+	}
+	*rvp = rv;
+	return error;
+}
+
+/*
  * wasm_kevent_slice: the blocking shape for __kevent100 (nvim/libuv, and
  * libevent if kqueue ever beats poll).  i386 and wasm32 agree on the
  * byte layout of struct kevent and struct timespec (32-bit pointers,
@@ -2864,85 +2950,44 @@ wasm_user_svc(int nr, int argp)
 		 * unimplemented svc logs the shell out at its first
 		 * prompt.  The i386 fd_set words are 32-bit fd_mask,
 		 * identical to this (wasm32) kernel's, so the guest sets
-		 * can be scanned and rewritten in place: convert to a
-		 * pollfd array, share wasm_poll_slice, map revents back
-		 * to the sets and return the ready count.  mask is
-		 * dropped (no async signals, see SYS_paccept).
+		 * are scanned and rewritten in place by wasm_fdset_poll.
+		 * mask is dropped (no async signals, see SYS_paccept); ts
+		 * is taken as a relative timeout, which is what readline
+		 * passes (NULL = wait forever).
 		 */
 		const struct sys___pselect50_args *pa = uap;
-		struct sys_poll_args la;
-		struct pollfd pf[WASM_PSELECT_MAXFD];
-		fd_set *in = SCARG(pa, in), *ou = SCARG(pa, ou);
-		fd_set *ex = SCARG(pa, ex);
-		int nd = SCARG(pa, nd), nfd = 0, i, to;
 
-		if (nd < 0 || nd > WASM_PSELECT_MAXFD * 32) {
-			error = EINVAL;
-			break;
-		}
-		to = wasm_ts_deadline_ms(SCARG(pa, ts));
-		for (i = 0; i < nd && nfd < WASM_PSELECT_MAXFD; i++) {
-			short ev = 0;
-
-			if (in != NULL && FD_ISSET(i, in))
-				ev |= POLLIN;
-			if (ou != NULL && FD_ISSET(i, ou))
-				ev |= POLLOUT;
-			if (ex != NULL && FD_ISSET(i, ex))
-				ev |= POLLPRI;
-			if (ev == 0)
-				continue;
-			pf[nfd].fd = i;
-			pf[nfd].events = ev;
-			pf[nfd].revents = 0;
-			nfd++;
-		}
-		SCARG(&la, fds) = pf;
-		SCARG(&la, nfds) = nfd;
-		error = wasm_poll_slice(l, &la, to, &rv);
+		error = wasm_fdset_poll(l, SCARG(pa, in), SCARG(pa, ou),
+		    SCARG(pa, ex), SCARG(pa, nd),
+		    wasm_ts_deadline_ms(SCARG(pa, ts)), &rv);
 		if (error == WASM_BLOCK || error == WASM_SIGDELIVERED)
 			return error;
-		if (error == 0 && rv > 0) {
-			int w, n = 0;
+		break;
+	}
+	case SYS___select50: {
+		/*
+		 * select(nd, in, ou, ex, tv): vim's ncurses front-end
+		 * blocks here waiting for console input, so an
+		 * unimplemented svc spins the engine at full tilt and
+		 * injected keystrokes never reach the program.  Same
+		 * fd_set<->pollfd path as __pselect50 (wasm_fdset_poll);
+		 * the only difference is a relative timeval rather than an
+		 * absolute timespec (NULL tv = wait forever).
+		 */
+		const struct sys___select50_args *sa = uap;
+		const struct timeval *tv = SCARG(sa, tv);
+		int64_t to = -1;
 
-			for (w = 0; w * __NFDBITS < nd; w++) {
-				fd_mask kr = 0, kw = 0, ke = 0;
-
-				for (i = 0; i < nfd; i++) {
-					fd_mask bit;
-					short re = pf[i].revents;
-
-					if (re == 0 ||
-					    (pf[i].fd / __NFDBITS) != w)
-						continue;
-					bit = (fd_mask)1 <<
-					    (pf[i].fd % __NFDBITS);
-					if (in != NULL && (re & (POLLIN |
-					    POLLERR | POLLHUP |
-					    POLLNVAL)) != 0) {
-						kr |= bit;
-						n++;
-					}
-					if (ou != NULL && (re & (POLLOUT |
-					    POLLERR | POLLHUP)) != 0) {
-						kw |= bit;
-						n++;
-					}
-					if (ex != NULL && (re & (POLLPRI |
-					    POLLERR | POLLHUP)) != 0) {
-						ke |= bit;
-						n++;
-					}
-				}
-				if (in != NULL)
-					in->fds_bits[w] &= kr;
-				if (ou != NULL)
-					ou->fds_bits[w] &= kw;
-				if (ex != NULL)
-					ex->fds_bits[w] &= ke;
-			}
-			rv = n;
+		if (tv != NULL) {
+			to = (int64_t)tv->tv_sec * 1000 +
+			    (tv->tv_usec + 999) / 1000;
+			if (to > INT_MAX)
+				to = INT_MAX;
 		}
+		error = wasm_fdset_poll(l, SCARG(sa, in), SCARG(sa, ou),
+		    SCARG(sa, ex), SCARG(sa, nd), (int)to, &rv);
+		if (error == WASM_BLOCK || error == WASM_SIGDELIVERED)
+			return error;
 		break;
 	}
 	case SYS_exit:

@@ -337,6 +337,11 @@ static const uint8_t i486_ptrmask[513] = {
 	 * wasm_loader.c scans them directly.  Slot 5 (mask) is dropped. */
 	[SYS___pselect50]	= I486_PTR(1) | I486_PTR(2) | I486_PTR(3) |
 				    I486_PTR(4),
+	/* __select50(nd, in, ou, ex, tv): same guest-pointer shape as
+	 * __pselect50 (three fd_sets and a timeout).  Handled by the
+	 * shared fd_set<->pollfd path (wasm_fdset_poll) in wasm_loader.c. */
+	[SYS___select50]	= I486_PTR(1) | I486_PTR(2) | I486_PTR(3) |
+				    I486_PTR(4),
 };
 
 /*
