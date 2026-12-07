@@ -244,6 +244,7 @@ void	wasm_sp_save(int *);
 void	wasm_sp_restore(int *);
 
 int	wasm_user_svc(int, int);
+static void	wasm_child_post_chld(pid_t);
 void	wasm_clock_tick(void);
 int	wasm_loader_load(struct vnode *, size_t, const char *);
 void	wasm_loader_run(void);
@@ -1175,6 +1176,9 @@ wasm_run_child(int32_t idx)
 	if (g == 0)
 		c->c_exitcode = c->c_rv;
 	c->c_proc->p_stat = SZOMB;
+	/* CLD_EXITED: notify the tracked parent so its reaper runs even if it
+	 * is blocked in a tty read with no keystroke (slice 3, wake-proof). */
+	wasm_child_post_chld(c->c_parent);
 	wasm_engine_depth_resume(saved_depth);
 	return 0;
 }
@@ -1277,6 +1281,15 @@ wasm_child_stop_pending(pid_t pid)
  * SIGCONT and SIGSTOP can be neither caught, blocked, nor ignored, so they are
  * always actionable regardless of l_sigmask or disposition.
  *
+ * SIGCHLD is not tty- or kill-generated: the kernel posts it on a parent when
+ * one of its children stops, continues, or exits (see wasm_child_post_chld),
+ * so that the shell's asynchronous reaper -- the only thing that learns a job
+ * changed state and thus clears pipeline_pgrp / prints [1]+Stopped / reaps --
+ * runs even while the shell is blocked reading the tty with no keystroke.  It
+ * rides the same p_sigpend -> gate -> drain route as the tty signals, which is
+ * why it belongs in this one list.  A parent that has it SIG_DFL or SIG_IGN is
+ * skipped by the gate (nothing to run) and consumed as IGNORE by the drain.
+ *
  * ASYMMETRY -- do not "simplify" this in slice 3: the GATE reads ONLY
  * c->c_proc->p_sigpend, never the host LWP's l_sigpend.  There is ONE shared
  * host LWP that runs every guest slice (its l_proc is repointed per slice), so
@@ -1288,7 +1301,7 @@ wasm_child_stop_pending(pid_t pid)
  * paths (pthread_kill, rt signals).
  */
 static const int wasm_native_sigs[] = {
-	SIGINT, SIGQUIT, SIGTSTP, SIGSTOP, SIGCONT, SIGTERM, SIGHUP
+	SIGINT, SIGQUIT, SIGTSTP, SIGSTOP, SIGCONT, SIGTERM, SIGHUP, SIGCHLD
 };
 
 /*
@@ -1328,6 +1341,15 @@ wasm_native_decide(int sig, uint32_t disp, int stopped)
 		if (disp > 1)
 			return WASM_SIGINT_HANDLER;
 		return WASM_SIGINT_KILL;
+	case SIGCHLD:
+		/* Default action for SIGCHLD is to ignore it.  Only a real
+		 * reaper handler runs; SIG_DFL and SIG_IGN both drop it.  A
+		 * stopped parent is never seen here (the stopped branch above
+		 * holds it until SIGCONT), matching POSIX: the notification
+		 * stays pending and lands once the job resumes. */
+		if (disp > 1)
+			return WASM_SIGINT_HANDLER;
+		return WASM_SIGINT_IGNORE;
 	}
 	return WASM_SIGINT_NONE;
 }
@@ -1361,6 +1383,8 @@ wasm_native_child_intr(struct wasm_child *c)
 			continue;		/* masked: deferred, don't wake */
 		disp = (c->c_i486 != NULL) ?
 		    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[sig] : 0;
+		if (sig == SIGCHLD && disp <= 1)
+			continue;	/* reaper-less parent: no wake to drop it */
 		if (wasm_native_decide(sig, disp, stopped) != WASM_SIGINT_NONE) {
 			mutex_exit(p->p_lock);
 			return 1;
@@ -1728,6 +1752,41 @@ wasm_child_descends(pid_t pid, pid_t ancestor)
 	return 0;
 }
 
+/*
+ * Post SIGCHLD to a child's tracked parent (c_parent) so its asynchronous
+ * reaper runs.  Called whenever one of this kernel's processes changes state
+ * that a POSIX parent is owed a notification for: exit (CLD_EXITED), a job
+ * stop (CLD_STOPPED) or resume (CLD_CONTINUED).  The signal rides the same
+ * p_sigpend -> gate -> drain route as the tty signals, so the pump reschedules
+ * the parent to its syscall boundary and the drain runs its handler even while
+ * the parent is blocked reading the tty with no keystroke -- the whole point of
+ * slice 3, since without it a shell never learns a job changed (pipeline_pgrp
+ * stays pinned at shell_pgrp and no [1]+Stopped / Running status is ever
+ * printed).  The proc-tree reparent-to-init on exit does not defeat this: the
+ * wasm reaper keys on c_parent, not p_pptr, and only the real c_parent ever
+ * reaches wasm_child_wait's slot scan, so init can never steal the reap.  A
+ * signal is a pending-bit, so repeated transitions before the parent runs
+ * coalesce to one wake, exactly as real sigqueue coalesces same-signals.
+ */
+static void
+wasm_child_post_chld(pid_t parent_pid)
+{
+	struct wasm_child *pc;
+	struct proc *pp;
+
+	pc = wasm_child_by_pid(parent_pid);
+	if (pc == NULL || pc->c_proc == NULL || pc->c_exited)
+		return;
+	pp = pc->c_proc;
+	mutex_enter(pp->p_lock);
+	sigaddset(&pp->p_sigpend.sp_set, SIGCHLD);
+	mutex_exit(pp->p_lock);
+	/* Wake a POLL/KEVENT/CONSOLE-blocked parent so the gate can reschedule
+	 * it to reach its boundary and the drain can deliver; the drain itself
+	 * needs no wake because a running child checks pending at every svc. */
+	wasm_activity++;
+}
+
 void	wasm_fg_intr(void);
 void
 wasm_fg_intr(void)
@@ -1906,6 +1965,10 @@ wasm_child_native_intr(int *signo)
 			c->c_block_reason = WASM_CBLOCK_STOP;
 			c->c_stopsig = sig;
 			c->c_stop_reported = 0;
+			/* CLD_STOPPED: the job-control parent must learn the
+			 * job stopped so its reaper reports [1]+Stopped and
+			 * clears the pipeline even with no further keystroke. */
+			wasm_child_post_chld(c->c_parent);
 			return WASM_SIGINT_STOP;
 		case WASM_SIGINT_IGNORE:
 		case WASM_SIGINT_RESUME:
@@ -2055,8 +2118,11 @@ wasm_child_post_sig(pid_t pid, int sig)
 	if (sig < 0 || sig >= 32)
 		return EINVAL;
 	if (sig != SIGINT && sig != SIGQUIT && sig != SIGTSTP &&
-	    sig != SIGSTOP && sig != SIGCONT && sig != SIGTERM && sig != SIGHUP)
+	    sig != SIGSTOP && sig != SIGCONT && sig != SIGTERM && sig != SIGHUP &&
+	    sig != SIGCHLD)
 		return 0;			/* accepted, not routable yet */
+
+	pid_t cont_parent = 0;
 
 	for (i = 0; i < WASM_CHILD_MAX; i++) {
 		struct wasm_child *c = &wasm_children[i];
@@ -2082,10 +2148,19 @@ wasm_child_post_sig(pid_t pid, int sig)
 		if (sig == SIGCONT) {
 			sigdelset(&p->p_sigpend.sp_set, SIGTSTP);
 			sigdelset(&p->p_sigpend.sp_set, SIGSTOP);
+			/* Resume of a genuinely-stopped job: its parent is owed
+			 * CLD_CONTINUED so `jobs` flips to Running and the job
+			 * is not shown as stopped any more.  Defer the post past
+			 * the loop so we never nest the parent's p_lock inside
+			 * this child's p_lock. */
+			if (c->c_block && c->c_block_reason == WASM_CBLOCK_STOP)
+				cont_parent = c->c_parent;
 		}
 		sigaddset(&p->p_sigpend.sp_set, sig);
 		mutex_exit(p->p_lock);
 	}
+	if (cont_parent != 0)
+		wasm_child_post_chld(cont_parent);	/* CLD_CONTINUED */
 	return matched ? 0 : ESRCH;
 }
 
