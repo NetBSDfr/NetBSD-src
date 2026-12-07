@@ -249,6 +249,7 @@ void	wasm_clock_tick(void);
 int	wasm_loader_load(struct vnode *, size_t, const char *);
 void	wasm_loader_run(void);
 int	wasm_child_spawn(const char *, char *const *);
+sigset_t *wasm_mask_home(struct proc *);
 
 /*
  * Startup info handed to _start as its single argument (wasm exports
@@ -273,6 +274,30 @@ static char *wasm_envp[] = { wasm_e0, wasm_e1, wasm_e2, wasm_e3, NULL };
 int	wasm_read_file(const char *, void **, size_t *);
 int	wasm_i486_fork(struct i486_vm *);
 static char wasm_arg0[128];
+
+/*
+ * Per-proc signal-mask home.  The wasm epoch runs every guest as one shared
+ * host LWP (lwp0/curlwp, retargeted via curlwp->l_proc), so curlwp->l_sigmask
+ * is a single global slot: a parent shielding SIGTSTP around its fg wait leaks
+ * that value into a later-resumed sibling slice, so a child's pending SIGTSTP
+ * looks masked forever and a fg job never stops on ^Z.  Each guest proc forked
+ * by wasm_proc_fork owns a synthetic idle LWP in p_lwps (never scheduled);
+ * its l_sigmask is that proc's authoritative mask -- read by the runnable gate
+ * (pump context) and the boundary drain (child context) and written back by
+ * SYS___sigprocmask14.  Returns NULL for init (proc 1, which runs on lwp0
+ * itself) or a proc with no synthetic LWP: callers then use curlwp->l_sigmask,
+ * so init stays on the pure-HEAD path and can never be corrupted by this.
+ */
+sigset_t *
+wasm_mask_home(struct proc *p)
+{
+	struct lwp *l;
+
+	if (p == NULL || p == initproc)
+		return NULL;
+	l = LIST_FIRST(&p->p_lwps);
+	return l != NULL ? &l->l_sigmask : NULL;
+}
 
 /*
  * Real-module support (used by exec_wasm32 for files that carry the
@@ -556,6 +581,17 @@ wasm_proc_fork(struct proc *p1, int copyfds)
 		 * l_priority -- no run/sleep queue touched.  See kern_lwp.c.
 		 */
 		l->l_syncobj = &sched_syncobj;
+		/*
+		 * Seed the inherited mask (POSIX: a forked child keeps the
+		 * parent's signal mask) so the child's mask home starts as the
+		 * forking parent's live value, not the empty memset above.  The
+		 * parent's authoritative mask is its own home, or curlwp's slot
+		 * when the parent is init.  curlwp->l_proc is the parent here.
+		 */
+		{
+			sigset_t *pm = wasm_mask_home(p1);
+			l->l_sigmask = pm != NULL ? *pm : curlwp->l_sigmask;
+		}
 		LIST_INSERT_HEAD(&p2->p_lwps, l, l_sibling);
 	}
 	mutex_enter(&proc_lock);
@@ -1378,9 +1414,11 @@ wasm_native_child_intr(struct wasm_child *c)
 
 		if (!sigismember(&p->p_sigpend.sp_set, sig))
 			continue;
-		if (sig != SIGCONT && sig != SIGSTOP &&
-		    sigismember(&curlwp->l_sigmask, sig))
-			continue;		/* masked: deferred, don't wake */
+		if (sig != SIGCONT && sig != SIGSTOP) {
+			sigset_t *sm = wasm_mask_home(c->c_proc);
+			if (sigismember(sm != NULL ? sm : &curlwp->l_sigmask, sig))
+				continue;	/* masked: deferred, don't wake */
+		}
 		disp = (c->c_i486 != NULL) ?
 		    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[sig] : 0;
 		if (sig == SIGCHLD && disp <= 1)
@@ -1937,9 +1975,11 @@ wasm_child_native_intr(int *signo)
 			sp = &p->p_sigpend;
 		else
 			continue;
-		if (sig != SIGCONT && sig != SIGSTOP &&
-		    sigismember(&l->l_sigmask, sig))
-			continue;		/* masked: defer to next boundary */
+		if (sig != SIGCONT && sig != SIGSTOP) {
+			sigset_t *sm = wasm_mask_home(p);
+			if (sigismember(sm != NULL ? sm : &l->l_sigmask, sig))
+				continue;	/* masked: defer to next boundary */
+		}
 		disp = (c->c_i486 != NULL) ?
 		    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[sig] : 0;
 		action = wasm_native_decide(sig, disp, stopped);
@@ -2235,7 +2275,7 @@ wasm_poll_slice(struct lwp *l, struct sys_poll_args *la, int to,
 		error = sys_poll(l, la, &rv);
 		if (error != 0 || rv != 0 || to == 0 || wasm_jspi == 0)
 			break;
-		if (wasm_i486_sigchld_before_block())
+		if (wasm_i486_sigchld_before_block(0))
 			return WASM_SIGDELIVERED;
 		if (have_deadline) {
 			getnanouptime(&nowts);
@@ -2412,7 +2452,7 @@ wasm_kevent_slice(struct lwp *l, const struct sys___kevent100_args *a,
 			}
 			break;
 		}
-		if (wasm_i486_sigchld_before_block())
+		if (wasm_i486_sigchld_before_block(0))
 			return WASM_SIGDELIVERED;
 		if (have_deadline) {
 			wasm_clock_tick();
@@ -2515,7 +2555,7 @@ wasm_write_slice(struct lwp *l, int nr, const void *uap, register_t *rvp)
 		if (error != EWOULDBLOCK || wasm_jspi == 0 ||
 		    (wasnb && !ispty))
 			break;
-		if (wasm_i486_sigchld_before_block()) {
+		if (wasm_i486_sigchld_before_block(1)) {
 			rv = 0;
 			error = EINTR;
 			break;
@@ -2642,7 +2682,7 @@ wasm_user_svc(int nr, int argp)
 			if (error != EWOULDBLOCK || wasm_jspi == 0 || wasnb)
 				break;
 			if (ispipe) {
-				if (wasm_i486_sigchld_before_block()) {
+				if (wasm_i486_sigchld_before_block(1)) {
 					rv = 0;
 					error = EINTR;
 					break;

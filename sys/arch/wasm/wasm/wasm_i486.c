@@ -148,6 +148,7 @@ extern int wasm_sleep_block(uint64_t);
 extern int wasm_child_spawn(const char *, char *const *);
 extern int wasm_child_post_sig(pid_t, int);
 extern int wasm_i486_fork(struct i486_vm *);
+extern sigset_t *wasm_mask_home(struct proc *);
 extern int wasm_read_file(const char *, void **, size_t *);
 extern void wasm_clock_tick(void);
 extern int wasm_child_sigterm_check(void);
@@ -400,12 +401,57 @@ wasm_i486_ret(struct i486_vm *vm, int rv)
  * interrupted syscall as EINTR.  Only plain (non SA_SIGINFO) handlers
  * are supported, which is what the shell installs.
  */
+/*
+ * What an interrupted call does after its handler returns, decided at the
+ * guest syscall boundary -- the epoch model's stand-in for the kernel's
+ * ERESTART-vs-EINTR split.  The reference turns a signal into EINTR only for a
+ * call that actually reached a sig-sleep; here that call has not run yet, so:
+ *   - the poll/select/kevent/sigsuspend multiplexors and the wait syscalls are
+ *     never restarted (POSIX and sys_select.c): they report EINTR so the
+ *     caller re-checks.  For wait4/wait6 this is what lets a shell whose
+ *     asynchronous SIGCHLD reaper already consumed a child's job-stop still
+ *     notice it: the reaper handler runs first at this boundary (it is woken by
+ *     the CLD_STOPPED post) and steals the stop from the blocking foreground
+ *     wait, so the wait can no longer return it.  Reporting EINTR makes bash's
+ *     waitchld see the interruption, find the status its handler recorded, and
+ *     walk to the prompt to print [1]+Stopped.  Restarting the wait instead
+ *     re-runs it, finds the stop already reported, and re-blocks into an
+ *     un-wakeable state -- the ^Z notice never prints without a further key.
+ *   - a restartable slow-I/O call restarts iff its handler set SA_RESTART
+ *     (bash sets it for SIGCHLD, not for SIGINT, so ^C still aborts a read);
+ *   - every other (fast) call simply runs after the handler -- a non-sleeping
+ *     syscall is never interrupted, so delivering on return must not destroy
+ *     its result (this is what let a SIGCHLD storm EINTR open()/glob() and
+ *     abort .bashoupi).
+ */
+static int
+i486_boundary_restart(int nr, int sig, uint32_t sig_restart)
+{
+
+	switch (nr) {
+	case SYS_poll: case SYS___pollts50:
+	case SYS___select50: case SYS___pselect50: case SYS___kevent100:
+	case SYS___sigsuspend14:
+	case SYS___wait450: case SYS_wait6:
+		return 0;
+	case SYS_read: case SYS_write:
+	case SYS_readv: case SYS_writev:
+	case SYS_ioctl:
+	case SYS_recvmsg: case SYS_sendmsg:
+	case SYS_recvfrom: case SYS_sendto:
+		return (sig_restart & (1u << sig)) ? 1 : 0;
+	default:
+		return 1;
+	}
+}
+
 static void
-i486_deliver_signal(struct i486_vm *vm, int signo)
+i486_deliver_signal(struct i486_vm *vm, int signo, int restart)
 {
 	uint32_t sp = vm->s.regs[R_ESP];
 
 	vm->sig_save = vm->s;
+	vm->sig_restart_now = restart;
 	if (i486_wr32(vm, sp - 4, (uint32_t)signo) != 0 ||
 	    i486_wr32(vm, sp - 8, I486_SIGRET) != 0) {
 		/* no stack room: drop the signal, resume as EINTR */
@@ -431,18 +477,25 @@ i486_deliver_signal(struct i486_vm *vm, int signo)
  * guest re-polls, and by then the reap has answered the blocked peer.
  */
 int
-wasm_i486_sigchld_before_block(void)
+wasm_i486_sigchld_before_block(int restartable)
 {
 	struct i486_vm *vm = wasm_current_i486();
 
 	if (vm == NULL || vm->sig_handler[SIGCHLD] <= 1 ||
 	    wasm_child_exited_count() <= 0)
 		return (0);
-	i486_deliver_signal(vm, SIGCHLD);	/* eip now points at the
-						 * handler; the SIGRET
-						 * sentinel reports poll
-						 * as EINTR, like a real
-						 * interrupted syscall. */
+	/*
+	 * Run the guest's SIGCHLD handler synchronously.  Whether the blocked
+	 * call restarts on handler return is decided here, by the caller's own
+	 * class: read/write pass restartable=1, the poll/kevent/select
+	 * multiplexors pass 0 (POSIX: never restarted, always EINTR so the
+	 * reaper's loop re-checks).  Even a restartable call only restarts if
+	 * its SIGCHLD handler was installed with SA_RESTART (bash does), so a
+	 * child's death no longer surfaces EINTR on a prompt or
+	 * command-substitution read -- the bug that bricked the powerline pane.
+	 */
+	i486_deliver_signal(vm, SIGCHLD,
+	    restartable && (vm->sig_restart & (1u << SIGCHLD)));
 	return (1);
 }
 
@@ -1037,7 +1090,8 @@ wasm_i486_syscall(struct i486_vm *vm)
 		vm->stop = 1;
 		return;
 	case WASM_SIGINT_HANDLER:
-		i486_deliver_signal(vm, SIGINT);
+		i486_deliver_signal(vm, SIGINT,
+		    i486_boundary_restart(nr, SIGINT, vm->sig_restart));
 		return;
 	default:
 		break;			/* NONE or IGNORE: run the syscall */
@@ -1073,7 +1127,8 @@ wasm_i486_syscall(struct i486_vm *vm)
 			vm->stop = 1;
 			return;
 		case WASM_SIGINT_HANDLER:
-			i486_deliver_signal(vm, nsig);
+			i486_deliver_signal(vm, nsig,
+			    i486_boundary_restart(nr, nsig, vm->sig_restart));
 			return;
 		default:
 			break;		/* NONE or IGNORE: run the syscall */
@@ -1213,6 +1268,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
 		struct sys___sigprocmask14_args a;
 		register_t r = 0;
+		sigset_t *home;
 
 		if (w == NULL)
 			goto efault;
@@ -1228,7 +1284,19 @@ wasm_i486_syscall(struct i486_vm *vm)
 			if (SCARG(&a, oset) == NULL)
 				goto efault;
 		}
+		/* Home the mask on THIS proc's synthetic LWP: load its current
+		 * authoritative mask into the shared host LWP so the generic
+		 * SIG_BLOCK/SIG_UNBLOCK below start from the right base, run the
+		 * syscall, then persist the result back to the home.  Without this
+		 * the value lives only in curlwp's single slot and a later slice
+		 * clobbers it (the ^Z leak).  For init (home NULL) this is the
+		 * pure-HEAD path: curlwp->l_sigmask only. */
+		home = wasm_mask_home(curlwp->l_proc);
+		if (home != NULL)
+			curlwp->l_sigmask = *home;
 		rv = sys___sigprocmask14(curlwp, &a, &r);
+		if (home != NULL)
+			*home = curlwp->l_sigmask;
 		wasm_i486_ret(vm, rv != 0 ? -rv : (int)r);
 		return;
 	}
@@ -1260,15 +1328,30 @@ wasm_i486_syscall(struct i486_vm *vm)
 		 * but not delivered.  act->sa_handler is the first word.
 		 */
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
-		uint32_t sig, handler;
+		uint32_t sig, handler, flags;
 
 		if (w == NULL)
 			goto efault;
 		sig = w[0];
 		if (w[1] != 0 && sig < 32 &&
-		    i486_rd32(vm, w[1], &handler) == 0)
+		    i486_rd32(vm, w[1], &handler) == 0) {
 			vm->sig_handler[sig] =
 			    handler;	/* raw: 0 DFL, 1 IGN, else handler addr */
+			/*
+			 * Record SA_RESTART for a real handler: sa_flags is at
+			 * offset 20 in the guest struct sigaction (sa_handler[4]
+			 * + sa_mask[16]), bit 0x0002.  It lets an interrupted
+			 * slow-I/O call be re-run on handler return (see the
+			 * SIGRET sentinel), so a SIGCHLD with a handler no longer
+			 * aborts a prompt/command-substitution read.
+			 */
+			if (handler > 1 &&
+			    i486_rd32(vm, w[1] + 20, &flags) == 0 &&
+			    (flags & 0x0002 /* SA_RESTART */))
+				vm->sig_restart |= 1u << sig;
+			else
+				vm->sig_restart &= ~(1u << sig);
+		}
 		wasm_i486_ret(vm, 0);
 		return;
 	}
@@ -1588,7 +1671,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 		wasm_child_run_pending();
 		if (vm->sig_handler[SIGCHLD] > 1 &&
 		    wasm_child_exited_count() > 0) {
-			i486_deliver_signal(vm, SIGCHLD);
+			i486_deliver_signal(vm, SIGCHLD, 0);
 			return;
 		}
 		/* Still-live child: block until it exits rather than spin
@@ -2618,6 +2701,8 @@ wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
 	for (size_t si = 0; si < __arraycount(t->vm.sig_handler); si++)
 		if (t->vm.sig_handler[si] != 1)
 			t->vm.sig_handler[si] = 0;
+	t->vm.sig_restart = 0;
+	t->vm.sig_restart_now = 0;
 	t->vm.sig_return_eip = 0;
 	error = i486_setup(t, image, size, argv, envp, path);
 	if (error != 0)

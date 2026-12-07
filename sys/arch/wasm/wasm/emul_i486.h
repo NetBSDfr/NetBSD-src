@@ -149,6 +149,18 @@ struct i486_vm {
 	uint32_t sig_handler[32];
 	struct i486_state sig_save;
 	uint32_t sig_return_eip;
+	/*
+	 * SA_RESTART support.  sig_restart has bit s set when the handler for
+	 * signal s was installed with SA_RESTART (bash installs its SIGCHLD
+	 * handler that way, so a child's death must not surface EINTR on the
+	 * interrupted prompt read -- that is what let a SIGCHLD storm abort
+	 * .bashoupi).  sig_restart_now is set at delivery to say the call being
+	 * interrupted should be re-run on handler return rather than report
+	 * EINTR; only a slow-device call interrupted at the syscall boundary
+	 * qualifies (see i486_boundary_restart and the SIGRET sentinel).
+	 */
+	uint32_t sig_restart;
+	int	 sig_restart_now;
 
 	/*
 	 * x87 FPU state, double-backed: ST(i) = fpreg[(fptop + i) & 7].
@@ -181,7 +193,7 @@ int  i486_run(struct i486_vm *vm, uint64_t max_steps);
  * a guest; it consults wasm_current_i486() (the running child's vm, NULL
  * for init/native) and runs a registered SIGCHLD handler synchronously.
  */
-int	wasm_i486_sigchld_before_block(void);	/* wasm_i486.c */
+int	wasm_i486_sigchld_before_block(int);	/* wasm_i486.c */
 void	*wasm_current_i486(void);		/* wasm_loader.c */
 
 #endif	/* _EMUL_I486_H_ */

@@ -1724,10 +1724,28 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 		 * as failed with EINTR, as a real signal return does.
 		 */
 		if (vm->sig_return_eip != 0 && s->eip == vm->sig_return_eip) {
+			int restart = vm->sig_restart_now;
+
 			vm->sig_return_eip = 0;
+			vm->sig_restart_now = 0;
+			/*
+			 * The handler returned to the sentinel.  sig_save still
+			 * holds the trapped frame with eax = svc# and the arg
+			 * regs untouched (a kernel that will restart never
+			 * writes a return value).  If the path that delivered
+			 * the signal decided the interrupted call restarts,
+			 * rewind pc onto the int $0x80 (2 bytes) to re-enter the
+			 * same svc with the same args and zero progress, leaving
+			 * eax/eflags/esp alone -- the ERESTART sentinel's effect.
+			 * Otherwise report EINTR like a real signal return.
+			 */
 			vm->s = vm->sig_save;
-			s->regs[R_EAX] = 4;	/* EINTR */
-			s->eflags |= I486_CF;
+			if (restart)
+				s->eip -= 2;
+			else {
+				s->regs[R_EAX] = 4;	/* EINTR */
+				s->eflags |= I486_CF;
+			}
 			continue;
 		}
 		if (vm->dbg_steps > 0) {
