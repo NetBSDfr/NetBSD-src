@@ -149,7 +149,7 @@ extern int wasm_child_spawn(const char *, char *const *);
 extern int wasm_i486_fork(struct i486_vm *);
 extern int wasm_read_file(const char *, void **, size_t *);
 extern void wasm_clock_tick(void);
-extern int wasm_child_sigterm(void);
+extern int wasm_child_sigterm_check(void);
 extern pid_t wasm_tty_fg_pgid;
 extern void wasm_child_run_pending(void);
 extern int wasm_child_exited_count(void);
@@ -1009,14 +1009,25 @@ wasm_i486_syscall(struct i486_vm *vm)
 
 	/*
 	 * Ctrl-C pending for this child (set by the console line discipline
-	 * via wasm_fg_intr): stop the slice as if killed by SIGINT.  Checked
-	 * here, at every guest syscall boundary, because the epoch model
-	 * cannot preempt a slice mid-instruction -- a sleeping or I/O-blocked
-	 * command resumes here and dies; the shell's wait reports SIGINT.
+	 * via wasm_fg_intr).  Checked here, at every guest syscall boundary,
+	 * because the epoch model cannot preempt a slice mid-instruction.
+	 * Honour the guest's own SIGINT disposition rather than force a death:
+	 * with job control off the shell shields its own SIGINT while a job
+	 * runs, so a blind kill would destroy the session.  SIG_DFL dies (the
+	 * parent's wait reports WIFSIGNALED); SIG_IGN is dropped and the
+	 * syscall proceeds; a real handler is delivered now, and its return
+	 * via the SIGRET sentinel reports this syscall as EINTR exactly like a
+	 * signal that interrupted it.
 	 */
-	if (wasm_child_sigterm()) {
+	switch (wasm_child_sigterm_check()) {
+	case WASM_SIGINT_KILL:
 		vm->stop = 1;
 		return;
+	case WASM_SIGINT_HANDLER:
+		i486_deliver_signal(vm, SIGINT);
+		return;
+	default:
+		break;			/* NONE or IGNORE: run the syscall */
 	}
 
 	i486_trace_nr = nr;
@@ -1161,7 +1172,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 		if (w[1] != 0 && sig < 32 &&
 		    i486_rd32(vm, w[1], &handler) == 0)
 			vm->sig_handler[sig] =
-			    (handler > 1) ? handler : 0;	/* DFL/IGN -> none */
+			    handler;	/* raw: 0 DFL, 1 IGN, else handler addr */
 		wasm_i486_ret(vm, 0);
 		return;
 	}
@@ -1479,7 +1490,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 		 * EINTR as if a signal had interrupted the sleep.
 		 */
 		wasm_child_run_pending();
-		if (vm->sig_handler[SIGCHLD] != 0 &&
+		if (vm->sig_handler[SIGCHLD] > 1 &&
 		    wasm_child_exited_count() > 0) {
 			i486_deliver_signal(vm, SIGCHLD);
 			return;

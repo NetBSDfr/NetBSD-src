@@ -87,6 +87,17 @@ struct i486_state {
  * (NetBSD/i386 stack-passing ABI), sets regs[R_EAX]/[R_EDX] and the
  * carry flag (CF = error).  Set *stop = 1 to end i486_run with I486_OK.
  */
+/*
+ * wasm_child_sigterm_check() return codes (wasm_loader.c): what a pending
+ * Ctrl-C should do to the running child, decided by the guest's own SIGINT
+ * disposition.  The i486 syscall boundary acts on these; the native-wasm
+ * boundary only ever sees KILL, since its guest has no signal table.
+ */
+#define	WASM_SIGINT_NONE	0	/* nothing pending */
+#define	WASM_SIGINT_KILL	1	/* SIG_DFL: terminate with SIGINT */
+#define	WASM_SIGINT_IGNORE	2	/* SIG_IGN: drop it, resume syscall */
+#define	WASM_SIGINT_HANDLER	3	/* real handler: deliver it now */
+
 struct i486_vm {
 	struct i486_state s;
 	struct i486_mem m;
@@ -114,8 +125,12 @@ struct i486_vm {
 	 * signal: when a child exits, the parent's sigsuspend() call
 	 * synchronously invokes the installed SIGCHLD handler so the
 	 * shell's job state is updated and its wait loop can finish.
-	 * sig_handler[] holds per-signo handler addresses (0 = default/
-	 * none); sig_save holds the context interrupted at delivery and
+	 * sig_handler[] holds the disposition the guest installed per signum,
+	 * as set: 0 = SIG_DFL, 1 = SIG_IGN, >1 = a handler address (valid
+	 * guest handlers live far above 1, so the three cases are
+	 * unambiguous).  Keeping SIG_IGN distinct from SIG_DFL lets the Ctrl-C
+	 * path honour a job that ignores or handles SIGINT instead of forcing
+	 * a death.  sig_save holds the context interrupted at delivery and
 	 * sig_return_eip the sentinel address the handler returns to.
 	 */
 	uint32_t sig_handler[32];

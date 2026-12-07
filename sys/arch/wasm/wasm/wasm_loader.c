@@ -1490,22 +1490,63 @@ wasm_sigsuspend_block(void)
  */
 pid_t	wasm_tty_fg_pgid;
 
+static struct wasm_child *
+wasm_child_by_pid(pid_t pid)
+{
+	struct wasm_child *c;
+	int i;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		c = &wasm_children[i];
+		if (c->c_proc != NULL && c->c_proc->p_pid == pid)
+			return c;
+	}
+	return NULL;
+}
+
+/*
+ * True if pid reaches ancestor by climbing the tracked spawn chain
+ * (c_parent links).  Used to tell a login shell's foreground jobs from the
+ * shell itself and its ancestors, which must never receive ^C.
+ */
+static int
+wasm_child_descends(pid_t pid, pid_t ancestor)
+{
+	struct wasm_child *c;
+	int hops = 0;
+
+	while (pid > 0 && hops++ < WASM_CHILD_MAX) {
+		c = wasm_child_by_pid(pid);
+		if (c == NULL)
+			return 0;
+		if (c->c_parent == ancestor)
+			return 1;
+		pid = c->c_parent;
+	}
+	return 0;
+}
+
 void	wasm_fg_intr(void);
 void
 wasm_fg_intr(void)
 {
 	struct wasm_child *c;
+	pid_t init, sess = 0, shell = 0;
 	int i;
 
 	/*
-	 * Ctrl-C is SIGINT to the tty's foreground process group.  Mark
-	 * every live child in the group recorded from TIOCSPGRP to die
-	 * at its next syscall boundary; a blocked member is made runnable
-	 * again by wasm_child_runnable's c_sigterm check, so ^C now stops
-	 * a fully-blocked foreground job (a pipeline waiting on a pipe),
-	 * not just the running slice.  The prompt reader is skipped: the
-	 * interactive shell lives in its own group, and a child blocked
-	 * on console input is the reader even when groups coincide.
+	 * Ctrl-C is SIGINT to the tty's foreground job.  A shell with job
+	 * control on publishes the job's process group via TIOCSPGRP, so the
+	 * group-target path below marks that whole group.  The console shell
+	 * here runs with monitor mode off (``set -m`` is ignored), so no group
+	 * is ever published and fg_pgid stays 0; but the shell still forks each
+	 * job into its own group, so the foreground jobs are exactly the login
+	 * shell's live *descendants*.  The shell, its session leader and init
+	 * are its *ancestors* -- never reachable by the descendant walk below
+	 * -- so ^C cannot destroy the session even before the per-job SIGINT
+	 * disposition is consulted at the syscall boundary
+	 * (wasm_child_sigterm_check): a job that installed a handler (bash,
+	 * vim, tmux) survives and reaps ^C itself.
 	 */
 	if (wasm_tty_fg_pgid > 0) {
 		for (i = 0; i < WASM_CHILD_MAX; i++) {
@@ -1521,34 +1562,68 @@ wasm_fg_intr(void)
 		}
 		return;
 	}
-	if (wasm_console_reader || wasm_current_child < 0)
-		return;			/* prompt reader or init: leave it */
-	c = &wasm_children[wasm_current_child];
-	if (!c->c_exited)
-		c->c_sigterm = 1;
+
+	if (initproc == NULL)
+		return;
+	init = initproc->p_pid;
+	for (i = 0; i < WASM_CHILD_MAX; i++) {	/* login: init's direct child */
+		c = &wasm_children[i];
+		if (c->c_proc != NULL && !c->c_exited && c->c_parent == init)
+			sess = c->c_proc->p_pid;
+	}
+	if (sess != 0) {
+		for (i = 0; i < WASM_CHILD_MAX; i++) {	/* the login shell */
+			c = &wasm_children[i];
+			if (c->c_proc != NULL && !c->c_exited &&
+			    c->c_parent == sess)
+				shell = c->c_proc->p_pid;
+		}
+	}
+	if (shell == 0)
+		return;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		c = &wasm_children[i];
+		if (c->c_proc == NULL || c->c_exited)
+			continue;
+		if (c->c_proc->p_pgid == shell)
+			continue;		/* the shell's own group */
+		if (wasm_child_descends(c->c_proc->p_pid, shell))
+			c->c_sigterm = 1;
+	}
 }
 
 /*
- * child_sigterm: called at a guest syscall boundary.  If the running
- * child has a pending Ctrl-C, record its terminating signal and
- * return 1 so the caller stops the slice; the parent's wait then
- * reports WIFSIGNALED(SIGINT).
+ * wasm_child_sigterm_check: called at a guest syscall boundary.  If the
+ * running child has a pending Ctrl-C, consume it and return what the guest's
+ * own SIGINT disposition asks for (WASM_SIGINT_*), so the caller can kill,
+ * ignore, or deliver a handler rather than force a death that would override
+ * a handler the guest installed.  A native wasm guest has no signal table,
+ * so SIGINT is always fatal (KILL) for it.
  */
-int	wasm_child_sigterm(void);
+int	wasm_child_sigterm_check(void);
 int
-wasm_child_sigterm(void)
+wasm_child_sigterm_check(void)
 {
 	struct wasm_child *c;
+	uint32_t disp;
 
 	if (wasm_current_child < 0)
-		return 0;
+		return WASM_SIGINT_NONE;
 	c = &wasm_children[wasm_current_child];
 	if (!c->c_sigterm)
-		return 0;
+		return WASM_SIGINT_NONE;
 	c->c_sigterm = 0;
-	if (!c->c_exited)
-		c->c_termsig = SIGINT;
-	return 1;
+	if (c->c_exited)
+		return WASM_SIGINT_NONE;
+	disp = (c->c_i486 != NULL) ?
+	    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[SIGINT] : 0;
+	if (disp > 1)
+		return WASM_SIGINT_HANDLER;
+	if (disp == 1)
+		return WASM_SIGINT_IGNORE;
+	c->c_termsig = SIGINT;
+	return WASM_SIGINT_KILL;
 }
 
 /*
@@ -1942,8 +2017,8 @@ wasm_user_svc(int nr, int argp)
 		printf("[sock] pid %d svc %d enter\n",
 		    (int)curlwp->l_proc->p_pid, nr);
 
-	/* Ctrl-C pending: unwind the slice as if killed by SIGINT. */
-	if (wasm_child_sigterm()) {
+	/* Ctrl-C pending (native guest: SIGINT is always fatal here). */
+	if (wasm_child_sigterm_check() == WASM_SIGINT_KILL) {
 		wasm_engine_throw();	/* to wasm_run_child */
 		/* NOTREACHED */
 	}
