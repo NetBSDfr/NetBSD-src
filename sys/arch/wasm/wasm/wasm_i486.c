@@ -1042,6 +1042,28 @@ wasm_i486_syscall(struct i486_vm *vm)
 		break;			/* NONE or IGNORE: run the syscall */
 	}
 
+	/*
+	 * A native SIGINT/SIGQUIT the tty line discipline posted to this task
+	 * (a tmux pane's ^C route -- the console path above cannot reach it
+	 * because tmux keeps the console raw).  Honour the guest disposition
+	 * exactly as the console SIGINT does.  A no-op on the cooked console,
+	 * where no native tty signal is generated.
+	 */
+	{
+		int nsig;
+
+		switch (wasm_child_native_intr(&nsig)) {
+		case WASM_SIGINT_KILL:
+			vm->stop = 1;
+			return;
+		case WASM_SIGINT_HANDLER:
+			i486_deliver_signal(vm, nsig);
+			return;
+		default:
+			break;		/* NONE or IGNORE: run the syscall */
+		}
+	}
+
 	i486_trace_nr = nr;
 	i486_trace_on = (i486_trace_budget-- > 200);
 	if (i486_trace_on) {
@@ -1160,7 +1182,41 @@ wasm_i486_syscall(struct i486_vm *vm)
 	case SYS__lwp_self:
 		wasm_i486_ret(vm, (int)curlwp->l_proc->p_pid);
 		return;
-	case SYS___sigprocmask14: case SYS_compat_16___sigaction14:
+	case SYS___sigprocmask14: {
+		/*
+		 * Honour the real mask: block/unblock/setmask into
+		 * curlwp->l_sigmask so the tty-posted drain
+		 * (wasm_child_native_intr) can gate on it.  A guest that shields
+		 * SIGINT (the shell around `wait`) keeps that shield, and a
+		 * signal masked in a critical section is deferred to the next
+		 * boundary (an unblock is itself a syscall), never dropped.  The
+		 * guest sigset is 128-bit, ABI-identical to this wasm32 kernel's,
+		 * so the translated pointer goes straight to the syscall.  This
+		 * replaces the old stub that returned 0 and left the mask dead.
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+		struct sys___sigprocmask14_args a;
+		register_t r = 0;
+
+		if (w == NULL)
+			goto efault;
+		memset(&a, 0, sizeof(a));
+		SCARG(&a, how) = (int)w[0];
+		if (w[1] != 0) {
+			SCARG(&a, set) = (const sigset_t *)i486_h(&vm->m, w[1]);
+			if (SCARG(&a, set) == NULL)
+				goto efault;
+		}
+		if (w[2] != 0) {
+			SCARG(&a, oset) = (sigset_t *)i486_h(&vm->m, w[2]);
+			if (SCARG(&a, oset) == NULL)
+				goto efault;
+		}
+		rv = sys___sigprocmask14(curlwp, &a, &r);
+		wasm_i486_ret(vm, rv != 0 ? -rv : (int)r);
+		return;
+	}
+	case SYS_compat_16___sigaction14:
 	case SYS___sigaltstack14: case SYS_getcontext:
 	case SYS_setcontext:
 	case SYS____lwp_park60: case SYS_compat_50__lwp_park:

@@ -1186,6 +1186,36 @@ wasm_child_has_exited(pid_t pid)
 	return 0;
 }
 
+/*
+ * Is a native tty-signal (SIGINT/SIGQUIT) pending on this child's proc that
+ * the boundary drain (wasm_child_native_intr) would act on right now?  tty.c's
+ * ISIG posts process-directed via pgrp2signal, so it lands in p_sigpend (the
+ * synthetic, never-scheduled LWP keeps l_sigpend empty); a signal the guest
+ * masked in l_sigmask is not actionable and must NOT wake the child, or the
+ * pump would spin on it every cycle.  This is only a *scheduling* predicate: it
+ * must not consume -- the drain does, at the syscall boundary.  Without it a
+ * TIME/POLL/KEVENT-blocked child (the foreground `sleep`, a `wait`, the console
+ * reader) would never be rescheduled to reach that boundary, so a tmux pane's
+ * ^C would sit pending until the sleep's own deadline made it runnable.
+ */
+static int
+wasm_native_intr_ready(struct proc *p)
+{
+	int sig = 0;
+
+	if (p == NULL)
+		return 0;
+	mutex_enter(p->p_lock);
+	if (sigismember(&p->p_sigpend.sp_set, SIGINT))
+		sig = SIGINT;
+	else if (sigismember(&p->p_sigpend.sp_set, SIGQUIT))
+		sig = SIGQUIT;
+	if (sig != 0 && sigismember(&curlwp->l_sigmask, sig))
+		sig = 0;			/* masked: leave pending, no wake */
+	mutex_exit(p->p_lock);
+	return sig;
+}
+
 int	wasm_child_runnable(int32_t);
 int
 wasm_child_runnable(int32_t idx)
@@ -1205,8 +1235,9 @@ wasm_child_runnable(int32_t idx)
 	 * concurrency mode; the single-threaded base demo never blocks here.
 	 */
 	if (c->c_block && wasm_concurrency) {
-		if (c->c_sigterm)
-			return 1;	/* Ctrl-C pending: run it so it dies */
+		if (c->c_sigterm || wasm_native_intr_ready(c->c_proc))
+			return 1;	/* Ctrl-C pending (console flag or native
+					 * tty signal): run it so it dies / acts */
 		switch (c->c_block_reason) {
 		case WASM_CBLOCK_CONSOLE:
 			return wasm_console_has_input();
@@ -1624,6 +1655,81 @@ wasm_child_sigterm_check(void)
 		return WASM_SIGINT_IGNORE;
 	c->c_termsig = SIGINT;
 	return WASM_SIGINT_KILL;
+}
+
+/*
+ * Drain a native signal the tty line discipline posted to the running child.
+ *
+ * A tmux pane's console is in raw mode, so nullcons never calls wasm_fg_intr
+ * for it: the ^C/^Z bytes reach the pane pty, where tty.c's ISIG fires
+ * ttysignal -> pgrp2signal, which posts a *native* SIGINT/SIGQUIT to the
+ * emul_i486 proc.  Nothing here read that native set before, so it sat
+ * pending forever and ^C looked dead inside tmux (see console_input_cit).  The
+ * console path (wasm_child_sigterm_check) covers only the cooked-console
+ * c_sigterm flag; this covers the tty-posted case.
+ *
+ * The disposition is the guest's own vm->sig_handler[] -- NOT the kernel's
+ * l_sigactions, which the sigaction shim never populates (so issignal would
+ * mis-decide a handler as SIG_DFL).  Honour it exactly like the console path:
+ * a handler is delivered, SIG_IGN dropped, SIG_DFL dies (c_termsig => the
+ * parent's wait reports WIFSIGNALED).  A signal the guest masked in l_sigmask
+ * is left pending and re-taken on the next boundary (an unblock is itself a
+ * syscall).  SIGTSTP (job stop) is deliberately absent: it needs scheduler
+ * stop-state (slice 2), not a death.  LW_PENDSIG bookkeeping (issignal clears
+ * it) is deferred to slice 3 -- inert under this cooperative scheduler today.
+ */
+int
+wasm_child_native_intr(int *signo)
+{
+	struct wasm_child *c;
+	struct lwp *l = curlwp;
+	struct proc *p = l->l_proc;
+	sigpend_t *sp = NULL;
+	ksiginfo_t ksi;
+	int sig = 0;
+
+	*signo = 0;
+	if (wasm_current_child < 0)
+		return WASM_SIGINT_NONE;
+	c = &wasm_children[wasm_current_child];
+	if (c->c_exited)
+		return WASM_SIGINT_NONE;
+
+	mutex_enter(p->p_lock);
+	if (sigismember(&l->l_sigpend.sp_set, SIGINT)) {
+		sp = &l->l_sigpend;
+		sig = SIGINT;
+	} else if (sigismember(&p->p_sigpend.sp_set, SIGINT)) {
+		sp = &p->p_sigpend;
+		sig = SIGINT;
+	} else if (sigismember(&l->l_sigpend.sp_set, SIGQUIT)) {
+		sp = &l->l_sigpend;
+		sig = SIGQUIT;
+	} else if (sigismember(&p->p_sigpend.sp_set, SIGQUIT)) {
+		sp = &p->p_sigpend;
+		sig = SIGQUIT;
+	}
+	if (sig != 0 && sigismember(&l->l_sigmask, sig)) {
+		mutex_exit(p->p_lock);	/* masked: leave pending, retry later */
+		return WASM_SIGINT_NONE;
+	}
+	if (sig != 0)
+		(void)sigget(sp, &ksi, sig, NULL);	/* consume; owns ksiginfo */
+	mutex_exit(p->p_lock);
+	if (sig == 0)
+		return WASM_SIGINT_NONE;
+
+	*signo = sig;
+	switch (c->c_i486 != NULL ?
+	    (uint32_t)((struct i486_vm *)c->c_i486)->sig_handler[sig] : 0) {
+	case 0:
+		c->c_termsig = sig;		/* SIG_DFL: die */
+		return WASM_SIGINT_KILL;
+	case 1:
+		return WASM_SIGINT_IGNORE;	/* SIG_IGN: drop */
+	default:
+		return WASM_SIGINT_HANDLER;	/* deliver guest handler */
+	}
 }
 
 /*

@@ -98,6 +98,12 @@ struct i486_state {
 #define	WASM_SIGINT_IGNORE	2	/* SIG_IGN: drop it, resume syscall */
 #define	WASM_SIGINT_HANDLER	3	/* real handler: deliver it now */
 
+int	wasm_child_native_intr(int *);	/* wasm_loader.c: drain a native
+					 * SIGINT/SIGQUIT posted to the running
+					 * child by the tty layer (a pty/tmux
+					 * pane's only ^C route); *signo returns
+					 * the signal for the caller to deliver */
+
 struct i486_vm {
 	struct i486_state s;
 	struct i486_mem m;
