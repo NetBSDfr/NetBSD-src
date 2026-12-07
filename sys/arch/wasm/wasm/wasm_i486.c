@@ -342,6 +342,13 @@ static const uint8_t i486_ptrmask[513] = {
 	 * shared fd_set<->pollfd path (wasm_fdset_poll) in wasm_loader.c. */
 	[SYS___select50]	= I486_PTR(1) | I486_PTR(2) | I486_PTR(3) |
 				    I486_PTR(4),
+	/* POSIX per-process interval timers, stubbed in wasm_loader.c
+	 * (see SYS_timer_create there).  Translate only the slot each
+	 * writes through: timer_create's &timerid out param, settime's
+	 * ovalue, gettime's value.  timer_delete's id is a plain int. */
+	[SYS_timer_create]	= I486_PTR(2),
+	[SYS___timer_settime50]	= I486_PTR(3),
+	[SYS___timer_gettime50]	= I486_PTR(1),
 };
 
 /*

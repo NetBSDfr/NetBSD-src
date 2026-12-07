@@ -2990,6 +2990,50 @@ wasm_user_svc(int nr, int argp)
 			return error;
 		break;
 	}
+	/*
+	 * POSIX per-process interval timers, stubbed to succeed.  vim 9's
+	 * mch_settimeout() calls timer_create()/__timer_settime50() to arm
+	 * its ESC-vs-Alt timeout; with no handler the svc returned
+	 * -EINVAL and vim popped "E1286: Could not set timeout" on every
+	 * ESC.  The timer never fires (no SIGEV delivery), so ESC
+	 * detection falls back to the plain read/select path that already
+	 * works -- the prompt is gone and nothing regresses.  Deliberately
+	 * stateless: the id is a fixed sentinel the stubs ignore, enough
+	 * for vim's "already created" check to avoid re-creating.
+	 */
+	case SYS_timer_create: {
+		const struct sys_timer_create_args *ca = uap;
+		timer_t *idp = SCARG(ca, timerid);
+
+		if (idp == NULL) {
+			error = EFAULT;
+			break;
+		}
+		*idp = 1;	/* non-zero sentinel; stubs ignore the value */
+		error = 0;
+		break;
+	}
+	case SYS___timer_settime50: {
+		const struct sys___timer_settime50_args *ta = uap;
+		struct itimerspec *ov = SCARG(ta, ovalue);
+
+		if (ov != NULL)
+			memset(ov, 0, sizeof(*ov));	/* report disarmed */
+		error = 0;
+		break;
+	}
+	case SYS___timer_gettime50: {
+		const struct sys___timer_gettime50_args *ga = uap;
+		struct itimerspec *vp = SCARG(ga, value);
+
+		if (vp != NULL)
+			memset(vp, 0, sizeof(*vp));	/* disarmed */
+		error = 0;
+		break;
+	}
+	case SYS_timer_delete:
+		error = 0;
+		break;
 	case SYS_exit:
 		if (wasm_current_child >= 0) {
 			struct wasm_child *c = &wasm_children[wasm_current_child];
