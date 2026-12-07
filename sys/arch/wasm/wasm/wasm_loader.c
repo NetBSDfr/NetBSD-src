@@ -576,6 +576,19 @@ wasm_proc_fork(struct proc *p1, int copyfds)
 	 * child would leave its orphans pointing at freed proc memory.
 	 */
 	LIST_INSERT_HEAD(&p1->p_children, p2, p_sibling);
+	/*
+	 * Inherit the controlling-terminal flag, exactly as fork1() does
+	 * (kern_fork.c: if (p1->p_session->s_ttyvp != NULL && p1->p_lflag &
+	 * PL_CONTROLT) p2->p_lflag |= PL_CONTROLT).  p_session is p_pgrp->
+	 * pg_session, so the p_pgrp assignment above already gave the child
+	 * the parent's session; PL_CONTROLT is the other half of isctty().
+	 * Without it isctty(child,tp) is false and the child's TIOCSPGRP
+	 * returns ENOTTY, so a job-control shell cannot make its own group
+	 * the tty foreground group: ^Z/^C never reach the child through the
+	 * tty.  p_lflag was zeroed above, so this must set it explicitly.
+	 */
+	if (p1->p_session->s_ttyvp != NULL && (p1->p_lflag & PL_CONTROLT))
+		p2->p_lflag |= PL_CONTROLT;
 	atomic_inc_uint(&nprocs);
 	mutex_exit(&proc_lock);
 	return p2;
