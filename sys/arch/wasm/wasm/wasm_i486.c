@@ -2573,9 +2573,23 @@ wasm_i486_reload(struct wasm_i486_task *t, const void *image, size_t size,
 	t->vm.fpsw = 0;
 	t->vm.fpcw = 0x037f;
 	memset(t->vm.xmm, 0, sizeof(t->vm.xmm));	/* fresh SSE state */
-	/* exec resets signal handlers to default and clears any pending
-	 * synchronous delivery from the old image */
-	memset(t->vm.sig_handler, 0, sizeof(t->vm.sig_handler));
+	/*
+	 * exec resets signal dispositions the way POSIX requires: a CAUGHT
+	 * handler does not survive exec (reset to SIG_DFL) but an IGNORED
+	 * one does.  This is not cosmetic -- it is what protects a
+	 * backgrounded job.  With job control off an async job shares the
+	 * shell's process group, so the tty's ^C/^Z (ISIG -> pgrp2signal)
+	 * reaches it too; only the inherited-and-exec-preserved SIG_IGN it
+	 * carries keeps it from dying or stopping.  A blanket reset made
+	 * those jobs look "survived" only when the signal happened not to
+	 * be delivered, not by real inheritance.  The raw table is
+	 * 0=SIG_DFL, 1=SIG_IGN, >1=handler address, so keep the 1s and
+	 * zero everything else.  Also clear any synchronous delivery state
+	 * carried over from the old image.
+	 */
+	for (size_t si = 0; si < __arraycount(t->vm.sig_handler); si++)
+		if (t->vm.sig_handler[si] != 1)
+			t->vm.sig_handler[si] = 0;
 	t->vm.sig_return_eip = 0;
 	error = i486_setup(t, image, size, argv, envp, path);
 	if (error != 0)
