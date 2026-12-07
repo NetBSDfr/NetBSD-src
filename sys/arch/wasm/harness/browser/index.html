@@ -316,6 +316,13 @@ async function pump() {
         const before = instance.exports.wasm_child_steps(idx);
         await runChild(idx);
         slices++;
+        // Yield to the task queue periodically.  A CPU-bound child returns
+        // WASM_BLOCK without suspending, so the awaited promising() call
+        // resolves on a microtask only and this tight loop never lets
+        // xterm.js input (keystrokes, Ctrl-C) or rendering run -- the
+        // console froze while `yes`/nvim spun.  setTimeout(0) forces a task
+        // turn so pending input is delivered (browsers have no setImmediate).
+        if ((slices & 31) === 0) await new Promise((r) => setTimeout(r, 0));
         if (instance.exports.wasm_child_exited(idx)) {
           childExited = true; pass = true; continue;
         }

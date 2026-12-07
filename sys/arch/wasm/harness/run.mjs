@@ -292,6 +292,13 @@ async function pump() {
         const before = instance.exports.wasm_child_steps(idx);
         await runChild(idx);
         slices++;
+        // Yield to the macrotask (libuv poll) queue periodically.  A
+        // CPU-bound child returns WASM_BLOCK without suspending, so the
+        // awaited promising() call resolves on a microtask only and this
+        // tight loop never lets the stdin 'data' (keystrokes, Ctrl-C) fire
+        // -- the console froze while `yes`/nvim spun.  setImmediate forces
+        // an event-loop turn so pending console input is delivered.
+        if ((slices & 31) === 0) await new Promise((r) => setImmediate(r));
         if (instance.exports.wasm_child_exited(idx)) {
           childExited = true; pass = true; continue;
         }
