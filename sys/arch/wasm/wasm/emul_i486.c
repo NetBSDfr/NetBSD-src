@@ -92,6 +92,14 @@ sext(uint32_t v, int sz)
  * and both sides are LE); previously each access paid an out-of-line
  * i486_h() call and a per-byte accumulation loop -- the per-access tax on
  * the interpreter's hottest operation.
+ *
+ * sz is always 1, 2, or 4 at every rd_mem/wr_mem call site: the integer
+ * paths pass literal 1/2/4 or a value derived from (op & 1) ? 4 : 1.  FPU
+ * and SSE memory operands (which use 8- and 10-byte real/temporal forms,
+ * and 16-byte XMM) never route through here -- they use the dedicated
+ * fp_load/fp_store and x_rd/x_st accessors that address guest memory via
+ * i486_h() directly.  So the sz>=5 fallback to a 4-byte access below is
+ * unreachable; do not add wider generic callers.
  */
 static inline int __attribute__((always_inline))
 rd_mem(struct i486_vm *vm, uint32_t va, int sz, uint32_t *out)
