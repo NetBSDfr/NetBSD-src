@@ -85,19 +85,35 @@ sext(uint32_t v, int sz)
 	return (v & bit) ? v | ~sz_mask(sz) : v & sz_mask(sz);
 }
 
-static int
+/*
+ * Memory fast path: the guest address space is one flat region (vm->m), so
+ * an access is a range check plus one little-endian load/store.  The memcpy
+ * forms emit single wasm i32/i16 loads (unaligned is architectural in wasm,
+ * and both sides are LE); previously each access paid an out-of-line
+ * i486_h() call and a per-byte accumulation loop -- the per-access tax on
+ * the interpreter's hottest operation.
+ */
+static inline int __attribute__((always_inline))
 rd_mem(struct i486_vm *vm, uint32_t va, int sz, uint32_t *out)
 {
-	uint8_t *p = i486_h(&vm->m, va);
-	int i;
+	uint8_t *p;
 
-	if (p == NULL || (uint32_t)(va - vm->m.vbase) + sz > vm->m.size) {
+	if (__predict_false(va < vm->m.vbase ||
+	    va - vm->m.vbase + (uint32_t)sz > vm->m.size)) {
 		vm->fault_va = va;
 		return -1;
 	}
-	*out = 0;
-	for (i = 0; i < sz; i++)
-		*out |= (uint32_t)p[i] << (8 * i);
+	p = vm->m.hbase + (va - vm->m.vbase);
+	if (sz == 4)
+		__builtin_memcpy(out, p, 4);
+	else if (sz == 2) {
+		uint16_t v16;
+
+		__builtin_memcpy(&v16, p, 2);
+		*out = v16;
+	} else {
+		*out = *p;
+	}
 #ifdef I486_WATCH
 	if (vm->watch_lo && va >= vm->watch_lo && va < vm->watch_hi) {
 		extern void i486_watch(struct i486_vm *, uint32_t, int,
@@ -108,18 +124,26 @@ rd_mem(struct i486_vm *vm, uint32_t va, int sz, uint32_t *out)
 	return 0;
 }
 
-static int
+static inline int __attribute__((always_inline))
 wr_mem(struct i486_vm *vm, uint32_t va, int sz, uint32_t v)
 {
-	uint8_t *p = i486_h(&vm->m, va);
-	int i;
+	uint8_t *p;
 
-	if (p == NULL || (uint32_t)(va - vm->m.vbase) + sz > vm->m.size) {
+	if (__predict_false(va < vm->m.vbase ||
+	    va - vm->m.vbase + (uint32_t)sz > vm->m.size)) {
 		vm->fault_va = va;
 		return -1;
 	}
-	for (i = 0; i < sz; i++)
-		p[i] = v >> (8 * i);
+	p = vm->m.hbase + (va - vm->m.vbase);
+	if (sz == 1)
+		*p = (uint8_t)v;
+	else if (sz == 2) {
+		uint16_t v16 = (uint16_t)v;
+
+		__builtin_memcpy(p, &v16, 2);
+	} else {
+		__builtin_memcpy(p, &v, 4);
+	}
 #ifdef I486_WATCH
 	if (vm->watch_lo && va >= vm->watch_lo && va < vm->watch_hi) {
 		extern void i486_watch(struct i486_vm *, uint32_t, int,
@@ -130,30 +154,28 @@ wr_mem(struct i486_vm *vm, uint32_t va, int sz, uint32_t v)
 	return 0;
 }
 
-static int
+static inline int __attribute__((always_inline))
 fetch8(struct i486_vm *vm, uint32_t *out)
 {
-	uint8_t *p = i486_h(&vm->m, vm->s.eip);
+	uint32_t va = vm->s.eip;
 
-	if (p == NULL) {
-		vm->fault_va = vm->s.eip;
+	if (__predict_false(va < vm->m.vbase ||
+	    va - vm->m.vbase >= vm->m.size)) {
+		vm->fault_va = va;
 		return -1;
 	}
-	*out = *p;
-	vm->s.eip++;
+	*out = *(vm->m.hbase + (va - vm->m.vbase));
+	vm->s.eip = va + 1;
 	return 0;
 }
 
-static int
+static inline int
 fetch16(struct i486_vm *vm, uint32_t *out)
 {
-	uint32_t lo, hi;
 
-	if (fetch8(vm, &lo))
+	if (rd_mem(vm, vm->s.eip, 2, out))
 		return -1;
-	if (fetch8(vm, &hi))
-		return -1;
-	*out = lo | (hi << 8);
+	vm->s.eip += 2;
 	return 0;
 }
 
