@@ -219,7 +219,7 @@ pop32(struct i486_vm *vm)
 }
 
 /* register file access with operand size (byte regs include ah..bh) */
-static uint32_t
+static inline uint32_t __attribute__((always_inline))
 reg_r(struct i486_vm *vm, int idx, int sz)
 {
 	uint32_t r;
@@ -232,7 +232,7 @@ reg_r(struct i486_vm *vm, int idx, int sz)
 	return r & 0xff;
 }
 
-static void
+static inline void __attribute__((always_inline))
 reg_w(struct i486_vm *vm, int idx, int sz, uint32_t v)
 {
 
@@ -250,7 +250,7 @@ reg_w(struct i486_vm *vm, int idx, int sz, uint32_t v)
 }
 
 /* flags: results are passed pre-masked to sz */
-static void
+static inline void __attribute__((always_inline))
 set_logic_flags(struct i486_vm *vm, uint32_t r, int sz)
 {
 
@@ -261,7 +261,7 @@ set_logic_flags(struct i486_vm *vm, uint32_t r, int sz)
 		vm->s.eflags |= I486_SF;
 }
 
-static void
+static inline void __attribute__((always_inline))
 set_add_flags(struct i486_vm *vm, uint64_t a, uint64_t b, uint32_t r, int sz)
 {
 	uint32_t m = sz_mask(sz), sign = sz_sign(sz);
@@ -279,7 +279,7 @@ set_add_flags(struct i486_vm *vm, uint64_t a, uint64_t b, uint32_t r, int sz)
 		vm->s.eflags |= I486_OF;
 }
 
-static void
+static inline void __attribute__((always_inline))
 set_sub_flags(struct i486_vm *vm, uint64_t a, uint64_t b, uint32_t r, int sz)
 {
 	uint32_t m = sz_mask(sz), sign = sz_sign(sz);
@@ -297,7 +297,7 @@ set_sub_flags(struct i486_vm *vm, uint64_t a, uint64_t b, uint32_t r, int sz)
 		vm->s.eflags |= I486_OF;
 }
 
-static int
+static inline int __attribute__((always_inline))
 cond_taken(struct i486_vm *vm, int cc)
 {
 	uint32_t f = vm->s.eflags;
@@ -335,7 +335,7 @@ struct rm {
 	uint32_t va;
 };
 
-static int
+static inline int __attribute__((always_inline))
 decode_modrm(struct i486_vm *vm, struct rm *rm)
 {
 	uint32_t m, sib = 0, disp = 0;
@@ -392,7 +392,7 @@ decode_modrm(struct i486_vm *vm, struct rm *rm)
 	return 0;
 }
 
-static int
+static inline int __attribute__((always_inline))
 rm_read(struct i486_vm *vm, struct rm *rm, int sz, uint32_t *out)
 {
 
@@ -403,7 +403,7 @@ rm_read(struct i486_vm *vm, struct rm *rm, int sz, uint32_t *out)
 	return rd_mem(vm, rm->va, sz, out);
 }
 
-static int
+static inline int __attribute__((always_inline))
 rm_write(struct i486_vm *vm, struct rm *rm, int sz, uint32_t v)
 {
 
@@ -415,7 +415,7 @@ rm_write(struct i486_vm *vm, struct rm *rm, int sz, uint32_t v)
 }
 
 /* ALU cores: alu = (opcode >> 3) & 7 */
-static int
+static inline int __attribute__((always_inline))
 alu_exec(struct i486_vm *vm, int alu, uint32_t a, uint32_t b, int sz,
     uint32_t *res)
 {
@@ -463,7 +463,7 @@ alu_exec(struct i486_vm *vm, int alu, uint32_t a, uint32_t b, int sz,
 }
 
 /* shift/rotate group: dir 0 left, 1 right; type 0 shl/shr, 1 sar */
-static int
+static inline int __attribute__((always_inline))
 shift_exec(struct i486_vm *vm, struct rm *rm, int sz, uint32_t cnt, int dir,
     int arith)
 {
@@ -513,7 +513,7 @@ shift_exec(struct i486_vm *vm, struct rm *rm, int sz, uint32_t cnt, int dir,
  * zeroing the low byte of every 16-bit byte-swapped value (notably the
  * destination port in connect(), which then hit sin_port==0 -> EADDRNOTAVAIL).
  */
-static int
+static inline int __attribute__((always_inline))
 rotate_exec(struct i486_vm *vm, struct rm *rm, int sz, uint32_t cnt, int sub)
 {
 	uint32_t v, r, m = sz_mask(sz);
@@ -563,7 +563,7 @@ rotate_exec(struct i486_vm *vm, struct rm *rm, int sz, uint32_t cnt, int sub)
 }
 
 /* f6/f7 group: test/not/neg/mul/imul/div/idiv */
-static int
+static inline int __attribute__((always_inline))
 grp_unary(struct i486_vm *vm, struct rm *rm, int sz, int sub,
     uint32_t imm)
 {
