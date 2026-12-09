@@ -190,6 +190,58 @@ i486_wr32(struct i486_vm *vm, uint32_t va, uint32_t v)
 	return 0;
 }
 
+/*
+ * Guest sigaction for the three svc variants (46 compat_13 sigaction13,
+ * 291 compat_16 sigaction14, 340 the sigtramp flavour): record the
+ * disposition from nsa and copy the current one out to osa.
+ * flags_off/oact_sz describe the variant's struct layout: struct
+ * sigaction13 is {handler, mask[4], flags@8}; the later layouts are
+ * {handler, mask[16], flags@20}.
+ *
+ * The osa copy-out is load-bearing: libc's read-modify-write helpers
+ * (siginterrupt, sigset, sighold, sigrelse) and app-level query-then-
+ * install loops build the next registration from the returned struct.
+ * Leaving it untouched made them install stack junk as the signal
+ * handler, which the synchronous delivery path then jumped into (the
+ * sshd/shell faults under nbakery).
+ */
+static int
+i486_sigaction_gva(struct i486_vm *vm, uint32_t sig, uint32_t nsa,
+    uint32_t osa, uint32_t flags_off, uint32_t oact_sz)
+{
+	uint32_t handler = 0, flags = 0, i;
+
+	if (sig == 0 || sig >= 32)
+		return (-EINVAL);
+	if (nsa != 0) {
+		if (i486_rd32(vm, nsa, &handler) != 0 ||
+		    i486_rd32(vm, nsa + flags_off, &flags) != 0)
+			return (-EFAULT);
+		vm->sig_handler[sig] = handler; /* raw: 0 DFL, 1 IGN, addr */
+		if (handler > 1 && (flags & 0x0002 /* SA_RESTART */))
+			vm->sig_restart |= 1u << sig;
+		else
+			vm->sig_restart &= ~(1u << sig);
+	}
+	if (osa != 0) {
+		/*
+		 * Copy out what our delivery model tracks: the raw
+		 * disposition word, an empty mask, and the SA_RESTART
+		 * bit of sa_flags; nothing else is honoured on delivery.
+		 */
+		if (i486_wr32(vm, osa, vm->sig_handler[sig]) != 0)
+			return (-EFAULT);
+		for (i = 4; i < oact_sz; i += 4) {
+			uint32_t v = (i == flags_off &&
+			    (vm->sig_restart & (1u << sig))) ? 0x0002u : 0u;
+
+			if (i486_wr32(vm, osa + i, v) != 0)
+				return (-EFAULT);
+		}
+	}
+	return (0);
+}
+
 static bool
 i486_str(struct i486_vm *vm, uint32_t va, char *buf, size_t len)
 {
@@ -1300,7 +1352,6 @@ wasm_i486_syscall(struct i486_vm *vm)
 		wasm_i486_ret(vm, rv != 0 ? -rv : (int)r);
 		return;
 	}
-	case SYS_compat_16___sigaction14:
 	case SYS___sigaltstack14: case SYS_getcontext:
 	case SYS_setcontext:
 	case SYS____lwp_park60: case SYS_compat_50__lwp_park:
@@ -1320,39 +1371,48 @@ wasm_i486_syscall(struct i486_vm *vm)
 		wasm_i486_ret(vm, e != 0 ? -e : 0);
 		return;
 	}
-	case SYS___sigaction_sigtramp: {
+	case SYS_compat_13_sigaction13: {
 		/*
-		 * sigaction(sig, act, oact, tramp, tramp_size): record the
-		 * handler so a synchronously delivered SIGCHLD can call
-		 * it (see i486_deliver_signal).  Other signals are accepted
-		 * but not delivered.  act->sa_handler is the first word.
+		 * sigaction13(sig, act, oact): 3-arg compat layout
+		 * (flags at +8).  Without this case the call falls through
+		 * to the generic host forwarder, which hands guest memory
+		 * pointers to the real kernel and would install a guest
+		 * handler address into the host process's sigacts.
 		 */
 		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
-		uint32_t sig, handler, flags;
 
 		if (w == NULL)
 			goto efault;
-		sig = w[0];
-		if (w[1] != 0 && sig < 32 &&
-		    i486_rd32(vm, w[1], &handler) == 0) {
-			vm->sig_handler[sig] =
-			    handler;	/* raw: 0 DFL, 1 IGN, else handler addr */
-			/*
-			 * Record SA_RESTART for a real handler: sa_flags is at
-			 * offset 20 in the guest struct sigaction (sa_handler[4]
-			 * + sa_mask[16]), bit 0x0002.  It lets an interrupted
-			 * slow-I/O call be re-run on handler return (see the
-			 * SIGRET sentinel), so a SIGCHLD with a handler no longer
-			 * aborts a prompt/command-substitution read.
-			 */
-			if (handler > 1 &&
-			    i486_rd32(vm, w[1] + 20, &flags) == 0 &&
-			    (flags & 0x0002 /* SA_RESTART */))
-				vm->sig_restart |= 1u << sig;
-			else
-				vm->sig_restart &= ~(1u << sig);
-		}
-		wasm_i486_ret(vm, 0);
+		wasm_i486_ret(vm, i486_sigaction_gva(vm, w[0], w[1],
+		    w[2], 8, 12));
+		return;
+	}
+	case SYS_compat_16___sigaction14: {
+		/* sigaction14(sig, act, oact): layout as the modern one. */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+
+		if (w == NULL)
+			goto efault;
+		wasm_i486_ret(vm, i486_sigaction_gva(vm, w[0], w[1],
+		    w[2], 20, 24));
+		return;
+	}
+	case SYS___sigaction_sigtramp: {
+		/*
+		 * sigaction(sig, act, oact, tramp, tramp_size): record the
+		 * handler so a synchronously delivered signal can call it
+		 * (see i486_deliver_signal) and hand the previous
+		 * disposition back through oact (see i486_sigaction_gva
+		 * for why the copy-out is mandatory).  The tramp and
+		 * version args select libc's return trampoline, which the
+		 * synchronous delivery model does not use.
+		 */
+		uint32_t *w = (uint32_t *)i486_h(&vm->m, esp + 4);
+
+		if (w == NULL)
+			goto efault;
+		wasm_i486_ret(vm, i486_sigaction_gva(vm, w[0], w[1],
+		    w[2], 20, 24));
 		return;
 	}
 	case SYS___getrusage50: {
