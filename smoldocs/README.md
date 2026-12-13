@@ -28,3 +28,10 @@ state lives in the handoff documents instead.
 - `p9-handoff.md` — operational state after the 2026-11-11 perf
   round (r25): what's committed, what remains for the aarch64
   resume machine, and the machine gotchas that cost hours.
+- `HANDOFF-wasm.md` — the full smolBSD-in-WASM story (2026-11-25 →
+  12-09, branch `supasmol-wasm`): the wasm32 kernel port, the in-kernel
+  i486 interpreter, the epoch scheduler and svc bridge, tmux/vim job
+  control, the node + browser harness, both performance campaigns
+  (×1.65 shipped, block-cache retired NO-GO), the closed sshd hunt —
+  plus the open-items menu and the gotcha ledger. Read it together
+  with `~/tmp/maki/wasmrun/HOWTO.md` before touching wasm work.
