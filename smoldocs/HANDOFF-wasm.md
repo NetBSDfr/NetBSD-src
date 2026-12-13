@@ -277,9 +277,15 @@ full detail. Summary:
   read "shared?" below): userland's rw qemu boots mutate what our hosts
   read.
   Protocol: boots `-snapshot`; writes only under an announced
-  `REPUBLISH <name> <bytes> sha256=<full-file> <dirty-state>` —
-  **sha256 computed after guest-off + the ~70 s FFS settle, never
-  before** — plus our ack; guest must be OFF before "done
+  `REPUBLISH <name> <bytes> sha256=<full-file> dirty-state:<state>`
+  — label form canonical (`key:value` survives commas inside the
+  state token; live announcements since 2026-12-09 already parse
+  this way); the line deliberately carries **no smolsig trailer** —
+  bytes+sha256 strictly dominate it, trailer identity lives in the
+  text above — and **sha256 is computed after guest-off + the
+  ~70 s FFS settle, never before**. **An ack means: re-hashed or
+  pulled copy == the announced sha256, mtime quoted.** Guest must
+  be OFF before "done
   writing". (2026-12-13: hosts are now DIFFERENT machines; same
   inode/dev numbers are consistent-with but not proof of a shared
   volume (dm-1 can exist twice). Frozen-state parity proven both
