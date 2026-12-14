@@ -28,6 +28,12 @@ state lives in the handoff documents instead.
 - `p9-handoff.md` — operational state after the 2026-11-11 perf
   round (r25): what's committed, what remains for the aarch64
   resume machine, and the machine gotchas that cost hours.
+- `BUILD-wasm-kernel.md` — how to build the wasm32 kernel on **both**
+  build hosts (Alpine container / Debian host): packages, the
+  portable `wasm-kernel.sh` flow, the one-time `config(8)` build with
+  its musl shim, the node ≥ 23 boot-test requirement, and the gotcha
+  ledger (bmake `/usr/share/mk` decoys, stripped `musl-dev`, dead
+  absolute-path symlinks, node-22 guest-fork bug).
 - `HANDOFF-wasm.md` — the full smolBSD-in-WASM story (2026-11-25 →
   12-09, branch `supasmol-wasm`): the wasm32 kernel port, the in-kernel
   i486 interpreter, the epoch scheduler and svc bridge, tmux/vim job
