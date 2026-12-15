@@ -210,9 +210,24 @@ i486_sigaction_gva(struct i486_vm *vm, uint32_t sig, uint32_t nsa,
     uint32_t osa, uint32_t flags_off, uint32_t oact_sz)
 {
 	uint32_t handler = 0, flags = 0, i;
+	uint32_t ohandler, orestart;
 
 	if (sig == 0 || sig >= 32)
 		return (-EINVAL);
+
+	/*
+	 * Snapshot the OLD disposition *before* nsa overwrites it: oldact
+	 * must report the disposition in effect on entry, not the one we are
+	 * about to install.  Reading vm->sig_handler[sig] after the store
+	 * below hands back the new handler, so libc's signal() wrapper --
+	 * which passes both nsa and osa -- returns the value it just set.
+	 * login captured that bogus SIG_IGN as its "original" and restored
+	 * it into the login shell, so every child was born with SIGINT
+	 * ignored and ^C never reached the foreground job.
+	 */
+	ohandler = vm->sig_handler[sig];
+	orestart = (vm->sig_restart >> sig) & 1u;
+
 	if (nsa != 0) {
 		if (i486_rd32(vm, nsa, &handler) != 0 ||
 		    i486_rd32(vm, nsa + flags_off, &flags) != 0)
@@ -225,15 +240,14 @@ i486_sigaction_gva(struct i486_vm *vm, uint32_t sig, uint32_t nsa,
 	}
 	if (osa != 0) {
 		/*
-		 * Copy out what our delivery model tracks: the raw
-		 * disposition word, an empty mask, and the SA_RESTART
-		 * bit of sa_flags; nothing else is honoured on delivery.
+		 * Copy out the disposition captured on entry: the raw
+		 * word, an empty mask, and the SA_RESTART bit of sa_flags;
+		 * nothing else is honoured on delivery.
 		 */
-		if (i486_wr32(vm, osa, vm->sig_handler[sig]) != 0)
+		if (i486_wr32(vm, osa, ohandler) != 0)
 			return (-EFAULT);
 		for (i = 4; i < oact_sz; i += 4) {
-			uint32_t v = (i == flags_off &&
-			    (vm->sig_restart & (1u << sig))) ? 0x0002u : 0u;
+			uint32_t v = (i == flags_off && orestart) ? 0x0002u : 0u;
 
 			if (i486_wr32(vm, osa + i, v) != 0)
 				return (-EFAULT);
