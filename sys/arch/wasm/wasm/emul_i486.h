@@ -135,6 +135,10 @@ int	wasm_child_native_intr(int *);	/* wasm_loader.c: drain a native
 					 * SIGHUP) posted to the running child;
 					 * returns the disposition action and
 					 * *signo the signal to deliver */
+struct i486_vm;
+void	i486_restore_sigmask(struct i486_vm *);
+					/* wasm_i486.c: POSIX temporary mask
+					 * undo at the SIGRET sentinel */
 int	wasm_child_post_sig(pid_t, int);	/* wasm_loader.c: post a native signal
 						 * to a kill(2)/_lwp_kill target
 						 * (mark it pending on p_sigpend);
@@ -178,6 +182,20 @@ struct i486_vm {
 	uint32_t sig_handler[32];
 	struct i486_state sig_save;
 	uint32_t sig_return_eip;
+	/*
+	 * POSIX temporary signal mask.  A real kernel adds the delivered
+	 * signal to the process mask for the duration of its handler, so a
+	 * handler that raises its own signal (bash's WCE pattern: raise
+	 * (SIGINT) from inside the SIGINT handler) defers that signal until
+	 * sigreturn instead of re-entering the handler.  Without this the
+	 * re-raise re-invoked readline's handler around a live read() and
+	 * corrupted line state (dropped keys, "wait_for: No record").
+	 * sig_mask_save holds the proc mask words (sigset_t is 4x u32) at
+	 * the outermost delivery; single-slotted like sig_save, because the
+	 * sentinel machinery serialises handler returns.
+	 */
+	uint32_t sig_mask_save[4];
+	int	 sig_mask_armed;
 	/*
 	 * SA_RESTART support.  sig_restart has bit s set when the handler for
 	 * signal s was installed with SA_RESTART (bash installs its SIGCHLD

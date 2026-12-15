@@ -1758,6 +1758,10 @@ i486_run(struct i486_vm *vm, uint64_t max_steps)
 
 			vm->sig_return_eip = 0;
 			vm->sig_restart_now = 0;
+			/* Handler over: undo the POSIX temporary mask so a
+			 * signal the handler itself raised (deferred, never
+			 * re-entrant) becomes deliverable again. */
+			i486_restore_sigmask(vm);
 			/*
 			 * The handler returned to the sentinel.  sig_save still
 			 * holds the trapped frame with eax = svc# and the arg

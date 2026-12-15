@@ -527,6 +527,44 @@ i486_deliver_signal(struct i486_vm *vm, int signo, int restart)
 	vm->s.regs[R_ESP] = sp - 8;
 	vm->s.eip = vm->sig_handler[signo];
 	vm->sig_return_eip = I486_SIGRET;
+
+	/*
+	 * POSIX: the delivered signal is blocked for the duration of its
+	 * handler.  Save the proc's authoritative mask once (nested
+	 * deliveries keep the outer save, mirroring the single-slot sig_save
+	 * the sentinel serialises) and add signo, so a handler that raises
+	 * its own signal -- bash's WCE kill-self from inside the SIGINT
+	 * handler -- defers to after the sentinel restore instead of
+	 * re-entering the handler mid-readline.  The drain and the runnable
+	 * gate both read this same mask home.
+	 */
+	_Static_assert(sizeof(sigset_t) == sizeof(vm->sig_mask_save),
+	    "sig_mask_save must cover sigset_t");
+	{
+		sigset_t *home = wasm_mask_home(curlwp->l_proc);
+		sigset_t *m = home != NULL ? home : &curlwp->l_sigmask;
+
+		if (!vm->sig_mask_armed) {
+			memcpy(vm->sig_mask_save, (const uint32_t *)m,
+			    sizeof(vm->sig_mask_save));
+			vm->sig_mask_armed = 1;
+		}
+		sigaddset(m, signo);
+	}
+}
+
+void
+i486_restore_sigmask(struct i486_vm *vm)
+{
+	sigset_t *home;
+	sigset_t *m;
+
+	if (!vm->sig_mask_armed)
+		return;
+	home = wasm_mask_home(curlwp->l_proc);
+	m = home != NULL ? home : &curlwp->l_sigmask;
+	memcpy((uint32_t *)m, vm->sig_mask_save, sizeof(vm->sig_mask_save));
+	vm->sig_mask_armed = 0;
 }
 
 /*
