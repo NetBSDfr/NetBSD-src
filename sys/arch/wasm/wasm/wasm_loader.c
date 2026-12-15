@@ -455,6 +455,7 @@ struct wasm_child {
 	int	c_exited;
 	int		c_exitcode;
 	int		c_sigterm;	/* Ctrl-C: terminate at next svc boundary */
+	int		c_sigtstp;	/* Ctrl-Z: stop at next svc boundary */
 	int		c_termsig;	/* signal it died from (wait status) */
 	int		c_stopsig;	/* signal it stopped from (W_STOPCODE) */
 	int		c_stop_reported;	/* a WUNTRACED wait already reported this
@@ -800,6 +801,7 @@ wasm_child_spawn(const char *path, char *const *uargv)
 	 * new child would die, stop, or skip its WUNTRACED report at once.
 	 */
 	c->c_sigterm = 0;
+	c->c_sigtstp = 0;
 	c->c_termsig = 0;
 	c->c_stopsig = 0;
 	c->c_stop_reported = 0;
@@ -940,6 +942,7 @@ wasm_i486_fork(struct i486_vm *vm)
 	 * new child would die, stop, or skip its WUNTRACED report at once.
 	 */
 	c->c_sigterm = 0;
+	c->c_sigtstp = 0;
 	c->c_termsig = 0;
 	c->c_stopsig = 0;
 	c->c_stop_reported = 0;
@@ -1407,6 +1410,11 @@ wasm_native_child_intr(struct wasm_child *c)
 
 	if (p == NULL)
 		return 0;
+	/* Console Ctrl-Z is a flag, not a pending sig: wake the child so its
+	 * next boundary drain posts it; the drain consults disposition and
+	 * the mask normally, so a job that shields TSTP defers, not spins. */
+	if (c->c_sigtstp)
+		return 1;
 	mutex_enter(p->p_lock);
 	for (i = 0; i < __arraycount(wasm_native_sigs); i++) {
 		int sig = wasm_native_sigs[i];
@@ -1451,9 +1459,9 @@ wasm_child_runnable(int32_t idx)
 	 * concurrency mode; the single-threaded base demo never blocks here.
 	 */
 	if (c->c_block && wasm_concurrency) {
-		if (c->c_sigterm || wasm_native_child_intr(c))
-			return 1;	/* Ctrl-C pending (console flag or native
-					 * tty/kill signal): run it so it acts */
+		if (c->c_sigterm || c->c_sigtstp || wasm_native_child_intr(c))
+			return 1;	/* Ctrl-C/Ctrl-Z pending (console flag or
+					 * native tty/kill signal): run it so it acts */
 		switch (c->c_block_reason) {
 		case WASM_CBLOCK_CONSOLE:
 			return wasm_console_has_input();
@@ -1893,6 +1901,71 @@ wasm_fg_intr(void)
 }
 
 /*
+ * fg_tstp: Ctrl-Z arrived on the console.  Same target selection as
+ * wasm_fg_intr -- the tty's foreground job only, never the shell, its
+ * session leader or init -- but instead of the terminate flag it sets a
+ * SIGTSTP request, consumed at the job's next syscall boundary by
+ * wasm_child_native_intr: disposition DFL stops the job
+ * (WASM_CBLOCK_STOP, W_STOPCODE reported once to the parent's WUNTRACED
+ * wait, CLD_STOPPED posted so the shell prints its "[1]+ Stopped"
+ * notice and the prompt returns).  With no fg job running the walk
+ * matches nothing, like the real tty signalling an empty foreground
+ * group with VSUSP.
+ */
+void	wasm_fg_tstp(void);
+void
+wasm_fg_tstp(void)
+{
+	struct wasm_child *c;
+	pid_t init, sess = 0, shell = 0;
+	int i;
+
+	if (wasm_tty_fg_pgid > 0) {
+		for (i = 0; i < WASM_CHILD_MAX; i++) {
+			c = &wasm_children[i];
+			if (c->c_proc == NULL || c->c_exited)
+				continue;
+			if (c->c_proc->p_pgid != wasm_tty_fg_pgid)
+				continue;
+			if (c->c_block &&
+			    c->c_block_reason == WASM_CBLOCK_CONSOLE)
+				continue;
+			c->c_sigtstp = 1;
+		}
+		return;
+	}
+
+	if (initproc == NULL)
+		return;
+	init = initproc->p_pid;
+	for (i = 0; i < WASM_CHILD_MAX; i++) {	/* login: init's direct child */
+		c = &wasm_children[i];
+		if (c->c_proc != NULL && !c->c_exited && c->c_parent == init)
+			sess = c->c_proc->p_pid;
+	}
+	if (sess != 0) {
+		for (i = 0; i < WASM_CHILD_MAX; i++) {	/* the login shell */
+			c = &wasm_children[i];
+			if (c->c_proc != NULL && !c->c_exited &&
+			    c->c_parent == sess)
+				shell = c->c_proc->p_pid;
+		}
+	}
+	if (shell == 0)
+		return;
+
+	for (i = 0; i < WASM_CHILD_MAX; i++) {
+		c = &wasm_children[i];
+		if (c->c_proc == NULL || c->c_exited)
+			continue;
+		if (c->c_proc->p_pgid == shell)
+			continue;		/* the shell's own group */
+		if (wasm_child_descends(c->c_proc->p_pid, shell))
+			c->c_sigtstp = 1;
+	}
+}
+
+/*
  * wasm_child_sigterm_check: called at a guest syscall boundary.  If the
  * running child has a pending Ctrl-C, consume it and return what the guest's
  * own SIGINT disposition asks for (WASM_SIGINT_*), so the caller can kill,
@@ -1962,6 +2035,20 @@ wasm_child_native_intr(int *signo)
 		return WASM_SIGINT_NONE;
 	stopped = (c->c_block && c->c_block_reason == WASM_CBLOCK_STOP);
 
+	/*
+	 * Console Ctrl-Z arrives as a per-child flag (no native sigpend
+	 * slot, mirroring the c_sigterm console path): fold it into this
+	 * drain as a posted SIGTSTP so the disposition, mask deferral,
+	 * the stop bookkeeping below and the CLD_STOPPED post to the
+	 * parent are identical to a kill-originated SIGTSTP.
+	 */
+	if (c->c_sigtstp) {
+		c->c_sigtstp = 0;
+		mutex_enter(p->p_lock);
+		sigaddset(&p->p_sigpend.sp_set, SIGTSTP);
+		mutex_exit(p->p_lock);
+	}
+
 	mutex_enter(p->p_lock);
 	for (i = 0; i < __arraycount(wasm_native_sigs); i++) {
 		int sig = wasm_native_sigs[i];
@@ -2005,6 +2092,19 @@ wasm_child_native_intr(int *signo)
 			c->c_block_reason = WASM_CBLOCK_STOP;
 			c->c_stopsig = sig;
 			c->c_stop_reported = 0;
+			/* Reflect the stop in the process state so ps(1) and
+			 * procfs report T (STAT column), as a real stopped job
+			 * does; the SIGCONT resume below restores SACTIVE. */
+			c->c_proc->p_stat = SSTOP;
+			/* ps renders the proc's synthetic idle LWP (the
+			 * only entry in p_lwps, never scheduled); stamp it
+			 * LSSTOP so the STAT column reports T, as a real
+			 * stopped job does. */
+			{
+				struct lwp *cl = LIST_FIRST(&p->p_lwps);
+				if (cl != NULL)
+					cl->l_stat = LSSTOP;
+			}
 			/* CLD_STOPPED: the job-control parent must learn the
 			 * job stopped so its reaper reports [1]+Stopped and
 			 * clears the pipeline even with no further keystroke. */
@@ -2012,6 +2112,21 @@ wasm_child_native_intr(int *signo)
 			return WASM_SIGINT_STOP;
 		case WASM_SIGINT_IGNORE:
 		case WASM_SIGINT_RESUME:
+			/*
+			 * A resume consumes the stop: reflect it in the
+			 * process state (ps T -> R) at the moment SIGCONT is
+			 * actually delivered, exactly where a real kernel
+			 * wakes the stopped proc.  Not at slice entry: the
+			 * pump's failed resume attempts also enter there,
+			 * while the job is still stopped.
+			 */
+			if (action == WASM_SIGINT_RESUME &&
+			    c->c_proc->p_stat == SSTOP) {
+				struct lwp *cl = LIST_FIRST(&p->p_lwps);
+				c->c_proc->p_stat = SACTIVE;
+				if (cl != NULL && cl->l_stat == LSSTOP)
+					cl->l_stat = LSSLEEP;
+			}
 			/* A resumed child with a SIGCONT handler still runs it. */
 			if (action == WASM_SIGINT_RESUME && disp > 1)
 				return WASM_SIGINT_HANDLER;
@@ -2021,6 +2136,13 @@ wasm_child_native_intr(int *signo)
 		}
 	}
 	mutex_exit(p->p_lock);
+	/* re-stamp the stop on the synthetic LWP: a pump resume attempt
+	 * may have epoch-touched it while the job is still stopped. */
+	if (stopped) {
+		struct lwp *cl = LIST_FIRST(&p->p_lwps);
+		if (cl != NULL && cl->l_stat != LSSTOP)
+			cl->l_stat = LSSTOP;
+	}
 	return WASM_SIGINT_NONE;
 }
 

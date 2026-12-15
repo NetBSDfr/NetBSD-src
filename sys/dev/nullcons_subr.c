@@ -225,6 +225,7 @@ nullcn_set_termios(const void *src)
 #define	TICRNL		(TIOS_FLAG(TIOS_IFLAG) & 0x00000100u)	/* ICRNL */
 #define	TCC(i)		nullcn_tios[16 + (i)]	/* cc[]: VEOF=0 VINTR=8 */
 #define	TVINTR		TCC(8)
+#define	TVSUSP		TCC(10)	/* VSUSP: ^Z, like tty.c's cc[VSUSP] */
 #define	TVEOF		TCC(0)
 
 void	nullcnputc(dev_t, int);		/* defined below */
@@ -233,6 +234,7 @@ int	wasm_console_input(int);
 int	wasm_console_has_input(void);
 void	wasm_console_eof(void);
 void	wasm_fg_intr(void);		/* wasm_loader.c: interrupt fg command */
+void	wasm_fg_tstp(void);		/* wasm_loader.c: stop fg command */
 void	nullcn_get_termios(void *);	/* console termios for the i486 shim */
 void	nullcn_set_termios(const void *);
 
@@ -282,6 +284,23 @@ wasm_console_input(int c)
 		}
 		nullcn_llen = 0;
 		wasm_fg_intr();		/* terminate a running fg command */
+		return 1;
+	}
+
+	/* ISIG: VSUSP suspends the foreground job.  The shell reports
+	 * "[1]+ Stopped" when the stop surfaces through its WUNTRACED
+	 * wait.  Echo ^Z with a newline, same shape as the ^C branch
+	 * above.  Raw mode (tmux holding the console) reaches neither
+	 * branch: the byte flows to the reader instead. */
+	if (TISIG && TVSUSP != 0 && c == TVSUSP) {
+		if (TECHO) {
+			nullcnputc(NODEV, '^');
+			nullcnputc(NODEV, 'Z');
+			nullcnputc(NODEV, '\r');
+			nullcnputc(NODEV, '\n');
+		}
+		nullcn_llen = 0;
+		wasm_fg_tstp();		/* suspend a running fg command */
 		return 1;
 	}
 
