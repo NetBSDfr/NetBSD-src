@@ -1181,6 +1181,45 @@ i486_fd_is_console(int fd)
 	return r;
 }
 
+/*
+ * True if fd is the /dev/tty ctty node and the caller holds a controlling
+ * terminal, i.e. the ctty driver will resolve it to the caller's real pty.
+ * The exact complement of the ctty branch in i486_fd_is_console() (same
+ * PL_CONTROLT discriminator), so a /dev/tty fd is answered by the console
+ * emulation here iff it is not ctl-resolved, and vice versa.  Such fds
+ * must take the pty ioctl route -- real svc plus the TIOCSETAW/AF
+ * downgrade -- because readpassphrase(3) (ssh's host-key and password
+ * prompts, ssh-keygen -p) issues tcsetattr(TCSAFLUSH) on /dev/tty before
+ * it writes its prompt: the raw TIOCSETAF waits in the tty layer for an
+ * output drain that nothing in the epoch model ever finishes, so the
+ * prompt never appears and the job is unkillable while the wedge spins
+ * the pump at full tilt.
+ */
+static bool
+i486_fd_is_ctl_ctty(int fd)
+{
+	struct file *fp;
+	bool r = false;
+
+	if (fd < 0 || (curlwp->l_proc->p_lflag & PL_CONTROLT) == 0)
+		return false;
+	fp = fd_getfile(fd);
+	if (fp != NULL) {
+		struct vnode *vp = fp->f_vnode;
+
+		if (vp != NULL && vp->v_type == VCHR) {
+			struct vattr va;
+			extern const struct cdevsw ctty_cdevsw;
+
+			if (VOP_GETATTR(vp, &va, curlwp->l_cred) == 0 &&
+			    cdevsw_lookup(va.va_rdev) == &ctty_cdevsw)
+				r = true;
+		}
+		fd_putfile(fd);
+	}
+	return r;
+}
+
 static void
 wasm_i486_syscall(struct i486_vm *vm)
 {
@@ -1604,7 +1643,7 @@ wasm_i486_syscall(struct i486_vm *vm)
 			wasm_i486_ret(vm, rv == 0 ? 0 : -rv);
 			return;
 		}
-		if (i486_fd_is_ptyfs(w[0])) {
+		if (i486_fd_is_ptyfs(w[0]) || i486_fd_is_ctl_ctty(w[0])) {
 			if (w[2] != 0 && p == NULL)
 				goto efault;
 			/*
