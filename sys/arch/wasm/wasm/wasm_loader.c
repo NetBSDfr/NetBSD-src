@@ -2757,6 +2757,33 @@ wasm_user_svc(int nr, int argp)
 				    vp != NULL && vp->v_mount != NULL &&
 				    strcmp(vp->v_mount->mnt_stat.f_fstypename,
 					"ptyfs") == 0;
+				/*
+				 * /dev/tty is the ctty node: a cdev mknod'd into
+				 * the tmpfs /dev, so the ptyfs fstype test above
+				 * misses it.  A read on it resolves per-process in
+				 * the ctty driver to either the caller's real pty
+				 * (a tmux pane) or the console (a never-had-a-ctty
+				 * process); either way a blocking read cv_sleeps,
+				 * which no runnable LWP can wake in the epoch
+				 * model.  Treat the ctty node like a pty: force
+				 * FNONBLOCK and let the pty host-wait retry below
+				 * re-run it, exactly as the ptyfs slave fd and the
+				 * console already do.
+				 */
+				if (!ispty && fp->f_type == DTYPE_VNODE &&
+				    vp != NULL && vp->v_type == VCHR) {
+					struct vattr va;
+					extern const struct cdevsw
+					    ctty_cdevsw;
+					extern const struct cdevsw
+					    *cdevsw_lookup(dev_t);
+
+					if (VOP_GETATTR(vp, &va,
+					    curlwp->l_cred) == 0 &&
+					    cdevsw_lookup(va.va_rdev) ==
+					    &ctty_cdevsw)
+						ispty = 1;
+				}
 				ispipe = fp->f_type == DTYPE_PIPE ||
 				    fp->f_type == DTYPE_SOCKET || ispty;
 				if (ispipe) {

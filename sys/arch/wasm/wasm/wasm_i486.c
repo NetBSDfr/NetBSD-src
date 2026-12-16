@@ -1152,10 +1152,29 @@ i486_fd_is_console(int fd)
 
 		if (vp != NULL && vp->v_type == VCHR) {
 			struct vattr va;
+			extern const struct cdevsw ctty_cdevsw;
 
-			if (VOP_GETATTR(vp, &va, curlwp->l_cred) == 0 &&
-			    va.va_rdev == cn_tab->cn_dev)
-				r = true;
+			/*
+			 * /dev/tty is the ctty node.  For a process with no
+			 * controlling terminal (init, the console shells, and
+			 * setsid/cron jobs -- PL_CONTROLT clear) keep it
+			 * behaving as the console here too, so the shim's
+			 * job-control/termios ioctl emulation (sh(1)/ksh(1)
+			 * j_init tcgetpgrp, tmux tcsetattr) still applies,
+			 * exactly as when /dev/tty was mknod'd to cn_dev.  A
+			 * process that does hold a ctty (a tmux pane) must NOT
+			 * be treated as the console: its /dev/tty ioctls go to
+			 * the real pty.  Only the ioctl dispatch consults this;
+			 * the kernel read/write path stays on the ctty fallback.
+			 */
+			if (VOP_GETATTR(vp, &va, curlwp->l_cred) == 0) {
+				if (va.va_rdev == cn_tab->cn_dev)
+					r = true;
+				else if ((curlwp->l_proc->p_lflag &
+				    PL_CONTROLT) == 0 &&
+				    cdevsw_lookup(va.va_rdev) == &ctty_cdevsw)
+					r = true;
+			}
 		}
 		fd_putfile(fd);
 	}
@@ -3091,22 +3110,47 @@ exec_i486_makecmds(struct lwp *l, struct exec_package *epp)
 			(void)sys_open(l, &oa, &rv);
 
 		/*
-		 * mknod /dev/tty.  Point it straight at the console device
-		 * rather than the ctty (major 3) indirection: the ctty driver
-		 * only resolves when the opening process has a controlling
-		 * terminal (PL_CONTROLT + s_ttyvp), which init(8) tears back
-		 * down as it re-opens the console, so /dev/tty would keep
-		 * failing ENXIO for every shell.  On this single-terminal
-		 * system /dev/tty *is* the console: open() hits nullcndev_open
-		 * (always 0), read/write reach the console ring, and the i486
-		 * shim answers the job-control ioctls (TIOCGPGRP/TIOCSPGRP) on
-		 * it.  Without this ksh warns "No controlling tty" and runs
-		 * without job control.
+		 * mknod /dev/tty as the ctty node (ctty_cdevsw), matching how
+		 * a real /dev/tty works: one generic node whose meaning is
+		 * resolved per-process in the ctty driver's open/read/write/
+		 * ioctl (cttyvp()), not baked into the devnode.  A process
+		 * with a controlling terminal -- a tmux pane shell and its
+		 * jobs, which acquire a real pty ctty (the i486 shim fakes
+		 * the job-control ioctls only on the *console* fd; a pane fd
+		 * takes the real ioctl path, so its TIOCSCTTY succeeded) --
+		 * resolves /dev/tty to its own pty.  This fixes programs that
+		 * read /dev/tty directly rather than stdin (ssh host-key and
+		 * password prompts, doas passphrases) from landing on the
+		 * console and wedging once tmux has drained the console ring.
+		 *
+		 * The console device itself is never adopted as a controlling
+		 * terminal on this port: the i486 exec shim answers TIOCSCTTY
+		 * on console fds without the real tty ioctl, so init and the
+		 * console shells never set PL_CONTROLT/s_ttyvp.  Pointing
+		 * /dev/tty straight back at cn_dev for everyone -- what the
+		 * old code did, and the cause of the pane hang above -- would
+		 * keep them working but break the panes; instead the ctty
+		 * driver falls back to cn_dev only for those never-had-a-ctty
+		 * processes (and for setsid/cron jobs that cleared it), via
+		 * the __WASM block in sys/kern/tty_tty.c.  Mode 0666 matches a
+		 * real /dev/tty; the ctty major is resolved below, not
+		 * hardcoded (slot 3 in this build, but it is registration-
+		 * assigned, so validate by open semantics, not by number).
 		 */
-		e2 = do_sys_mknod(l, "/dev/tty", S_IFCHR | 0666,
-		    cn_tab->cn_dev, UIO_SYSSPACE);
-		if (e2 != 0)
-			printf("i486: mknod /dev/tty failed: %d\n", e2);
+		{
+			extern const struct cdevsw ctty_cdevsw;
+			int cttypm = cdevsw_lookup_major(&ctty_cdevsw);
+
+			if (cttypm >= 0) {
+				e2 = do_sys_mknod(l, "/dev/tty",
+				    S_IFCHR | 0666, makedev(cttypm, 0),
+				    UIO_SYSSPACE);
+				if (e2 != 0)
+					printf("i486: mknod /dev/tty "
+					    "failed: %d\n", e2);
+			} else
+				printf("i486: no ctty major for /dev/tty\n");
+		}
 
 		/*
 		 * The standard null/zero/random/urandom nodes.  The image
