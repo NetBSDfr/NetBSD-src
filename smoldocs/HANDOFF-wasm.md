@@ -1,19 +1,26 @@
 # HANDOFF — smolBSD-in-WASM (wasm32 kernel port + in-kernel i486 interpreter + browser/node harness)
 
-*Written 2026-12-13. Covers the entire effort from 2026-11-25 to 2026-12-09
-(112 `wasm:` commits on branch `supasmol-wasm`), so a fresh session — human
-or agent — can resume without re-deriving anything.*
+*Written 2026-12-13, **status-updated 2026-12-24**. Covers the effort from
+2026-11-25 to 2026-12-24 (HEAD `94ba2cee41f`, branch `supasmol-wasm`; run
+`git log --oneline supasmol-wasm` for the exact set — 113 `wasm:`/`wasm/harness:`
+commits), so a fresh session — human or agent — can resume without re-deriving
+anything. Since 12-13: the **ctty / readpassphrase ssh-prompt saga (§17) is
+CLOSED** (C1/C2/C3, user-accepted); a **harness console-freeze fix** landed
+(`94ba2cee41f`); a **publish helper + 3-host ingress topology** is in place
+(§18, one re-run pending on the user's side); the **page-tables / software-MMU
+proposal was drafted then shelved** (§14.9); and the box was remapped again (§3).*
 
 **Sources of truth (in order):**
 - This document (state, decisions, roadmap, gotchas).
-- `~/tmp/maki/wasmrun/HOWTO.md` — operational harness doc. **Read it at the
-  start of every session touching wasmrun/browser/kernel-boot work.** Its
-  absolute location after the environment move is
-  `/homeimil/tmp/maki/wasmrun/HOWTO.md` (see §3).
+- `wasmrun/HOWTO.md` — operational harness doc. **Read it at the start of
+  every session touching wasmrun/browser/kernel-boot work.** Current absolute
+  location: **`/work/wasmrun/HOWTO.md`** (see §3; the old `/homeimil/...` home
+  is gone).
 - Session corpus: maki session `ChP5htUbUg462jFjnAgVu` (155 MB, imported;
-  resume with `maki -r ChP5htUbUg462jFjnAgVu`). Per-topic memory notes live
-  at `/homeimil/.local/state/maki/projects/imil-90e45822ce378b69/memories/`
-  (tags `wasm`, `i486`, `smolbsd`) — the names appear inline below.
+  resume with `maki -r ChP5htUbUg462jFjnAgVu`). Per-topic memory notes live at
+  `/home/maki/.local/state/maki/projects/work-1f92008dc8753ba3/memories/`
+  (tags `wasm`, `debug`, `signals`, `kernel`, `ctty`, `ssh`, `smolbsd`,
+  `browser_harness`, …) — the names appear inline below.
 - Git: `git log supasmol-wasm --oneline` (all commits `wasm:` /
   `wasm/harness:`, one commit = one validated fix).
 
@@ -48,34 +55,43 @@ Boot to prompt: ~3.5 s. The whole guest is one `WebAssembly.Instance`.
 | 12-07 | **The interactive-TTY saga**: native-signal drain (tmux ^C), per-proc sigmask ownership, SA_RESTART, SIGCHLD delivery, exec SIG_IGN inherit, stop/continue (job control at full parity with reference), select50 + timer stubs → **vim fully usable**, nvim headless green |
 | 12-08 | i486 **speed campaign phase 1: ×1.65 shipped**; boot attribution; **block-cache (trace-JIT-lite) campaign → NO-GO, concept retired** with banked harvest; browser 2 GB reload-race fix; public-deploy decision (ingress, relay-off) |
 | 12-09 | **sshd hang hunt → sigaction copy-out fix `5e585ff6126`** (HEAD); "hang" reclassified as measured RSA-keygen slowness (×250–494); 4.6 s "metronome" closed as *no mechanism identified*; canary deployed |
+| 12-10 → 12-13 | housekeeping: smolBSD license headers `72c80215caa`, ghost-home header symlinks → real files `2a2b28d2167`, two-host build doc `8b15812615b`; **sigaction `oldact` fix re-landed `311998c4494`**; box remap (`/work` becomes the live tree) |
+| 12-14 → 12-22 | **ctty / readpassphrase ssh-prompt saga (§17) — CLOSED**: `f4d5dc0cffa` (block delivered signal during guest handler) → `02a4feed02c` (tty-posted SIGTSTP → Ctrl-Z) → **C1 `d09525bb91b`** (console fallback in ctty driver) → **C2 `fae92b735ff`** (per-process /dev/tty) → **C3 `9c99818767e`** (downgrade flush tcsetattr so ssh prompts appear). User browser full-login verified; `userland` peer ACCEPTED |
+| 12-22 → 12-24 | **harness console-freeze fix** `94ba2cee41f` (pump yields on a 2 ms time budget, not only every 32 slices → `yes`/nvim spin no longer starves xterm); **publish tooling** `wasmrun/publish-smolwasm.sh` + browser symlinks made relative (§18); **page-tables / software-MMU proposal drafted & shelved** (§14.9) |
 
 ## 3. Where everything lives (post-move paths!)
 
-The box was remapped on 12-13: `/work` is now the live NetBSD-src checkout
-(old `~/src/NetBSD-src`), HEAD `5e585ff6126`, working tree clean (untracked
-`sys/arch/wasm/compile/` = build dir, keep). The **old home is mounted
-read-only-ish at `/homeimil`** (no `/home/imil` anymore). Everything else is
-still under the old home:
+Remapped AGAIN after 12-13: **`/homeimil` is now GONE.** `/work` is the live
+NetBSD-src checkout and is a bind of the host path `/home/imil/src/NetBSD-src`
+(memory `container-work-mount.md`) — HEAD `94ba2cee41f`, working tree clean
+apart from the build dir `sys/arch/wasm/compile/` (untracked, keep). The
+**`smolBSD` image tree is a SIBLING of `NetBSD-src` on the host**
+(`/home/imil/src/smolBSD/images`): reachable when working on the host (or via
+the `smith`→`tatooine` sshfs mount, §18) but **NOT inside the `/work` container
+bind** — so `browser/*.img` / `browser/netbsd` symlinks look **dangling inside
+the container** yet resolve on the host. **Do not** rewrite them to absolute
+paths; that is exactly what broke uploads (§18). Agent home is now `/home/maki`.
 
 | What | Where |
 |---|---|
-| Kernel tree (live) | `/work/sys/arch/wasm/{wasm,include,conf,compile,harness,webboot}` |
-| Built artifact | `/work/sys/arch/wasm/compile/WASM/netbsd` (2 168 704 B, built 12-09 11:04 == clean HEAD fix build; serve it, don't copy it) |
-| **Working harness** | `/homeimil/tmp/maki/wasmrun/` — run.mjs, run_boot.mjs, serve.mjs, net_relay.mjs, browser/, HOWTO.md, img/ |
-| Probe/bench scripts | `/homeimil/tmp/maki/*.py` (probe_*, bench_*, dbg_*, run_bb.py, build-kernel.sh) |
-| Root images | `/homeimil/src/smolBSD/images/*.img` — **owned by `userland` (intercom peer, named `work` in all older notes); NEVER rebuild or write** (see §10) |
-| Session corpus | `/homeimil/.local/state/maki/...` (memories + session jsonl), digest in project `work-1f92008dc8753ba3/memories/wasm-session-import.md` |
+| Kernel tree (live) | `/work/sys/arch/wasm/{wasm,include,conf,compile,harness,webboot}` (== host `/home/imil/src/NetBSD-src/...`) |
+| Built artifact | `/work/sys/arch/wasm/compile/WASM/netbsd` (**2 171 878 B**, HEAD `94ba2cee41f` == C3 tip build; serve it, don't copy it) |
+| **Working harness** | `/work/wasmrun/` — run.mjs, run_boot.mjs, serve.mjs, net_relay.mjs, browser/, HOWTO.md, **publish-smolwasm.sh** (§18) |
+| Root images | host `/home/imil/src/smolBSD/images/*.img` — **owned by `userland` (intercom peer, named `work` in older notes); NEVER rebuild or write** (see §10). Host sibling tree, not in the `/work` bind |
+| Session corpus / memories | `/home/maki/.local/state/maki/projects/work-1f92008dc8753ba3/` (memories + session jsonl) |
 
-**⚠ Harness drift (action pending user OK):** the committed in-tree harness
-`sys/arch/wasm/harness/` is **behind** the working copy — `browser/index.html`
-(+117 lines: 2 GB allocation retry loop, boot-overlay progress card, `fail()`/
-`unhandledrejection` fatal surfacing into xterm), `serve.mjs` (+44:
-`--bind` / `--no-relay` / `--max-age`, ETag/304), `run.mjs` (+39), and
-`run_boot.mjs` (BOOTATTR fork, **exists only in the working copy**). The
-Dec-8 fixes were never committed (harness commits are allowed — pattern
-`wasm/harness: <text>` — but validation-first policy held them). Syncing =
-first easy win; commit **only the harness files**, never `git add -A`.
-Also: `sys/arch/wasm/webboot/` is a **legacy** first-gen web-boot experiment
+**⚠ Harness drift (verify current per-file state before syncing):** as of 12-13
+these working-copy harness files were **ahead** of the committed in-tree
+`sys/arch/wasm/harness/` — `browser/index.html` (2 GB allocation retry loop,
+boot-overlay progress card, `fail()`/`unhandledrejection` fatal surfacing →
+xterm), `serve.mjs` (`--bind`/`--no-relay`/`--max-age`, ETag/304), `run.mjs`
+(+39), and `run_boot.mjs` (BOOTATTR fork, working-copy only). The index.html
+**pump-yield** fix has since been committed (`94ba2cee41f`); confirm what still
+needs syncing with `git status`/`git log` (the *served* set lives at
+`/work/wasmrun/browser/`, which §18 also publishes — it may be ahead of the
+tracked tree). Harness commits are allowed (pattern `wasm/harness: <text>`),
+validation-first; commit **only the harness files**, never `git add -A`.
+`sys/arch/wasm/webboot/` is a **legacy** first-gen web-boot experiment
 (committed `boot.js`/`kernel_worker.js`/`netbsd.wasm`) — superseded by
 `harness/browser/`, do not revive without checking §8 first.
 
@@ -310,7 +326,7 @@ TCP/UDP/ICMP; `ifconfig wio0 inet 10.0.99.2/24 up` + default route
 `WASM_UDP=1` adds UDP. ssh through the bridge works (Dec-2 fixes).
 Do not expose `/relay` without `--no-relay`-class thought (§8).
 
-## 12. The sshd-hang hunt (2026-12-09) — last closed thread
+## 12. The sshd-hang hunt (2026-12-09) — closed thread (§17 is now the latest)
 
 Memory `sshd_hang_nbakery.md` (rev 13 + final wording) is authoritative.
 
@@ -348,18 +364,22 @@ i486 core `138b486f3f6`→`e95a0bce197`→`e837d8689ab`→`167e35ed67b`→
 boot/syscalls `23aeb69d676`→`a5b92001c54`→`698e4e9ea42`; nvim `777b849aaa6`→
 `18c8e3d49ab`→`592a577a1d8`; signals/job-control cluster (§7)
 `af0bf7748d0`→`59fe553a26d`; speed `e67b8e94ffd`,`55db8e3c6d1`,`3c42fd386ea`;
-sigaction fix `5e585ff6126`.
+sigaction fix `5e585ff6126` (later re-landed as `311998c4494`). **Newest cluster
+(12-10 → 12-24):** license headers `72c80215caa`, ghost-home files `2a2b28d2167`,
+two-host build doc `8b15812615b`; ctty cluster `f4d5dc0cffa` → `02a4feed02c` →
+**C1 `d09525bb91b` → C2 `fae92b735ff` → C3 `9c99818767e`** (§17, CLOSED);
+harness pump-freeze fix `94ba2cee41f` (HEAD).
 
 ## 14. Open / parked / latent (resume menu, roughly by value)
 
 1. **Sync the harness drift** (§3): commit working-copy `browser/index.html`,
    `serve.mjs`, `run.mjs`, `run_boot.mjs`, HOWTO as `wasm/harness:` commits
    (needs user OK; validate by booting all images from the in-tree copy).
-2. **Public deploy**: re-rsync + container run-flags (`127.0.0.1`-only
-   publish),
-   relay OFF first launch (user-side go pending). Restart local `serve.mjs`
-   (§8). Consider repointing `browser/` symlinks from `/homeimil/...` to
-   `/work/...` after the move.
+2. **Public deploy** (now tool-ised → §18): `wasmrun/publish-smolwasm.sh` is
+   written and the browser symlinks are **relative** (the fix for the earlier
+   failed uploads). **One re-run on tatooine is pending on the user side** —
+   the agent cannot reach that host. relay-OFF first launch + `serve.mjs`
+   restart still stand (§8); nginx `/relay` WebSocket upgrade for `?net=1`.
 3. **Slice-3 signal convergence** (design, not bug): populate real
    `l_sigactions` + `e_sendsig` in emul_i486 so kernel `issignal/postsig`
    become usable; make nullcons a real tty and retire the `wasm_fg_intr`
@@ -379,6 +399,19 @@ sigaction fix `5e585ff6126`.
    stream root image directly into wasm memory (drop 475 MB JS copy).
 7. **CI `ARCH=i386` leg** — owner decision; unblocks reproducible gates.
 8. **Metronome canary** — only if a parked WAIT parent wakes again (§12).
+9. **Real page tables for the i386 guest (software MMU) — DRAFTED, SHELVED**
+   (user: "not now", 2026-12-24). Guest is VA==PA today: one flat `i486_mem`
+   per task, `mprotect` a no-op, every page RWX (`emul_i486.c:41`,
+   `wasm_i486.c:631`), fork = ~64 MB memcpy (`:121`). Plan: per-task
+   **Sv32-style 2-level radix page tables + a TLB**, walked in software (WASM
+   has no MMU; the format is internal because iSH-model guests never touch
+   their own tables) → enforced R/W/X, **COW fork**, demand-zero, guard pages,
+   per-process isolation. Biggest risk: the kernel's guest
+   `copyin`/`copyout`/`uiomove` take the identity `kcopy` branch
+   (`wasm_i486.c:45`) and must walk once present frames go non-contiguous.
+   Full plan: `~/.local/state/maki/plans/eager-brief-ghoul.md`. The wasm
+   kernel's OWN `pmap.c` stays VA==PA (impossible to page under WASM); booting
+   a full i386 *kernel* (would force real x86 paging) is out of scope.
 
 ## 15. Gotchas ledger (things that cost hours; each has a memory note)
 
@@ -391,6 +424,17 @@ before completion; never `git checkout <old-commit>` to A/B — it clobbers
 `compile/WASM/netbsd` that `browser/netbsd` symlinks (rebuild HEAD after);
 `git checkout -- file` reverts good uncommitted work too — commit validated
 experiments immediately; NEVER `git add -A`.
+
+**Publish/host (§18)**: three hosts — the script RUNS on **tatooine** (has
+ingress access), the tree+images live on **smith** (no ingress), the web server
+is **ingress**; smith's `/home/imil` is sshfs-mounted at `/home/imil/mnt/smith`
+on tatooine. **Absolute symlinks do NOT follow an sshfs mount** — they resolve
+against the mounting host's own root and dangle; `browser/` links are RELATIVE
+on purpose, never revert them. Inside the `/work` bind the image links look
+dangling (`../../../smolBSD` climbs out to `/smolBSD`) but resolve on the host —
+don't trust `ls -lL` under `/work` for them. `-L` is rsync/cp's deref flag, NOT
+an scp option. `publish-smolwasm.sh` aborts on any missing/dangling file (can't
+ship a half site) and only *prints* its staging dir (never auto-deletes).
 
 **Guest scripting**: guest tty truncates command lines > ~110 chars ⇒ one
 simple command per send; sentinels must be output-only (`echo R$((6*7))C$?`
@@ -422,21 +466,93 @@ crash-loops.
 ## 16. Resume checklist
 
 ```
-1. Read  /work/smoldocs/HANDOFF-wasm.md (this file)
-2. Read  /homeimil/tmp/maki/wasmrun/HOWTO.md
-3. git -C /work status  (expect clean; HEAD 5e585ff6126) && \
-   stat -c%s /work/sys/arch/wasm/compile/WASM/netbsd   # 2168704
+1. Read  /work/smoldocs/HANDOFF-wasm.md (this file) — note §17 (ctty saga,
+   CLOSED) and §18 (publish topology; one tatooine re-run pending)
+2. Read  /work/wasmrun/HOWTO.md
+3. git -C /work status (expect clean; HEAD 94ba2cee41f) && \
+   stat -c%s /work/sys/arch/wasm/compile/WASM/netbsd   # 2171878
 4. ps -eo pid,rss,etime,args | grep -E '[r]un|[s]erve'  # stray nodes?
-5. Boot (serial, background): cd /homeimil/tmp/maki/wasmrun && \
-   node run.mjs <netbsd-path> /homeimil/src/smolBSD/images/<img>.img
+5. Boot (serial, background): cd /work/wasmrun && \
+   node run.mjs /work/sys/arch/wasm/compile/WASM/netbsd <img>.img
+   # images live on the HOST at /home/imil/src/smolBSD/images (NOT in the
+   # /work bind); stage/mount them where the run can read them
 6. Green gates: boot banner + battery (MAKEDEV0 svc49-0 NBAKE-OK×3 ...) ;
    benches: ILDONE=N && 0× 'fault rv='
 7. Images/questions -> intercom `userland`; never write *.img; smolsig id
-8. Commits: `wasm:` / `wasm/harness:` texts, validated-only, file-by-file add
+8. Publish (public): on tatooine `cd /home/imil/mnt/smith/src/NetBSD-src/wasmrun
+   && ./publish-smolwasm.sh` (§18); NEVER make browser links absolute
+9. Commits: `wasm:` / `wasm/harness:` texts, validated-only, file-by-file add
 ```
 
-*End of handoff. The three threads that defined the last week — sigaction
-copy-out (fixed), keygen slowness (measured, mitigated), metronome (closed,
-no mechanism identified) — are recorded with their final, defensible
-wording in §12; do not let a future summary soften "no mechanism identified"
-back into a live hypothesis.*
+## 17. ctty / readpassphrase ssh-prompt saga (12-14 → 12-22) — CLOSED
+
+The browser `ssh`/`ssh-keygen` **hang** (frozen tab, 100 % CPU) was a
+controlling-terminal defect, **not** the §12 keygen slowness. In the browser the
+console is not a controlling tty the way `readpassphrase(3)` expects, so a
+program reading its passphrase off `/dev/tty` / the ctty node mis-resolved its
+ctty and spun instead of prompting. Fixed as the **C-series** (ctty driver /
+`wasm_i486.c`):
+
+- `f4d5dc0cffa` block the delivered signal during guest handler execution
+  (handler re-entrancy — the readline/WCE class).
+- `02a4feed02c` deliver tty-posted SIGTSTP so ^Z suspends the console job
+  (job-control parity on the null console).
+- **C1 `d09525bb91b`** fall back to the console in the ctty driver for procs
+  without a ctty.
+- **C2 `fae92b735ff`** resolve `/dev/tty` per-process so tmux pane programs
+  reach their own pty.
+- **C3 `9c99818767e`** downgrade the flush `tcsetattr` on the ctty node so the
+  ssh passphrase prompt actually appears (`i486_fd_is_ctl_ctty` + pty-ioctl
+  downgrade, `wasm_i486.c` +40/−1) — **the fix that closed the hang**.
+
+**Validation**: `#1097` battery green; **the user's real browser interactive
+login over the relay succeeded** (strongest signal in the series); the
+`readpassphrase` gate row GREEN on the canonical nbakery image (`6890bdc8…`).
+The `userland` peer content-reviewed the commits + run-report and **formally
+ACCEPTED C3 — the C-thread is CLOSED** (verdict (b): the two read-open boundary
+rows q1a/q1b were un-runnable in the harness for structural reasons — not
+pending — one confounded by `cat`→`bat`; C3's own `ssh-keygen -p` row went
+GREEN). Kernel artifact = served `#1097` = committed tip, `2 171 878 B`
+(`b97d3298…`). Canonical nbakery image was **never written** (boots used
+sha-verified scratch copies). **Do not re-touch** the `wasm_i486.c` ctty path
+unless reviving C4 (§14).
+
+## 18. Publish to ingress — 3-host topology (new; one re-run pending)
+
+Serve `wasmrun/browser/` publicly at smolbsd.org so `rescue`/`bsdshell`/
+`nbakery` boot in a tab. **Three hosts** (memory `smolwasm-publish-topology.md`):
+- **tatooine** — the user RUNS the publish here; has ingress access.
+- **smith** — holds `/home/imil/src/NetBSD-src` + `/home/imil/src/smolBSD/images`
+  (sibling); **no** ingress access. On tatooine, smith's `/home/imil` is
+  **sshfs-mounted at `/home/imil/mnt/smith`**.
+- **ingress** — public web server; DEST `/home/imil/www/smolbsd/smolwasm/`.
+
+**Bug that broke uploads + fix**: the 5 artifacts (`netbsd`, `rootimg.h`, 3×
+`*-i386.img`) are symlinks; they were **absolute** (`-> /home/imil/...`), which
+read *through the sshfs mount* resolve against **tatooine's own** `/home/imil/...`
+(absent) → dangling → skipped by `cp -L`/`rsync -L`. **All 5 are now RELATIVE**
+(`netbsd`/`rootimg.h` → `../../sys/...`; images → `../../../smolBSD/images/...`)
+so resolution stays inside the mounted subtree. **Never revert to absolute.**
+Inside the `/work` bind the image links look dangling (`../../../smolBSD` climbs
+out to `/smolBSD`) but resolve on the host.
+
+**Tool**: `wasmrun/publish-smolwasm.sh` (untracked scratch, mode 755; ask before
+committing). No sha checks (content churns); **aborts before transfer** on any
+missing/dangling required file (`ALLOW_MISSING=1` overrides); `cp -L` derefs into
+a staging dir; rsync-preferred / scp fallback; `mkdir -p` DEST first; **prints
+the staging dir on exit and does NOT auto-delete it** (remove it yourself).
+Run from tatooine: `cd /home/imil/mnt/smith/src/NetBSD-src/wasmrun &&
+./publish-smolwasm.sh`. **Status**: script final; browser links relative &
+verified at the host path; **one re-run on tatooine PENDING (user side)**. Then
+verify on ingress `ls -lL /home/imil/www/smolbsd/smolwasm/` (netbsd a regular
+~2.17 MB file, 3 images, `fonts/`, `rootimg.h`). nginx must upgrade `/relay` to
+WebSocket for `?net=1`; index pulls xterm from cdn.jsdelivr.net; ~690 MB total.
+Relay-off first-launch decision still stands (§14.2, §8).
+
+*End of handoff. The threads that defined this effort — sigaction copy-out
+(fixed, `5e585ff6126`/`311998c4494`), keygen slowness (measured, mitigated),
+metronome (closed, no mechanism identified), and the **ctty / readpassphrase
+ssh-prompt hang (§17) — CLOSED (C1/C2/C3, user-accepted)** — are recorded with
+their final, defensible wording in §12 and §17; do not let a future summary
+soften "no mechanism identified" back into a live hypothesis, nor reopen the
+ctty saga.*
