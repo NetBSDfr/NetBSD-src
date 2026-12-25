@@ -1425,6 +1425,9 @@
 /* syscall: "semtimedop" ret: "int" args: "int" "struct sembuf *" "size_t" "struct timespec *" */
 #define	SYS_semtimedop	506
 
-#define	SYS_MAXSYSCALL	507
+/* syscall: "pivot_root" ret: "int" args: "const char *" "const char *" */
+#define	SYS_pivot_root	507
+
+#define	SYS_MAXSYSCALL	508
 #define	SYS_NSYSENT	512
 #endif /* _SYS_SYSCALL_H_ */

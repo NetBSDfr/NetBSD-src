@@ -1712,6 +1712,200 @@ change_root(struct vnode *vp)
 }
 
 /*
+ * pivot_root(2): exchange the root file system for one that is
+ * already mounted, and move the old root to a caller-provided
+ * directory so it can be unmounted afterwards.  smolBSD: lets a
+ * minimal boot root hand / over to a file system mounted by
+ * userspace (e.g. mount_9p over vio9p) without needing a disk.
+ *
+ * A deliberately restricted variant of Linux pivot_root(2):
+ *
+ *  - newpath must name the mount point of a file system mounted
+ *    directly on a plain directory of the current root file
+ *    system; that mount becomes /.
+ *  - putold must be a plain, unmounted directory inside the new
+ *    root file system (not the new root itself); the old root is
+ *    attached there.
+ *  - only the calling process's root and cwd follow the swap
+ *    (change_root(), like Linux); other processes keep reaching
+ *    the old root through putold.  Processes naming the mount
+ *    point or a directory under putold as their cwd are not
+ *    adjusted: the intended caller is early init(8), with no
+ *    other activity yet.
+ *  - no init(8) or namespace restriction; privileged (the
+ *    chroot kauth right) only.
+ *
+ * Every failure happens during the lookups; the swap itself only
+ * mirrors the mount-point bookkeeping of mount_domount() (attach
+ * under the covered vnode's lock) and dounmount() (detach plus
+ * cache_purgevfs of the leaving mount), transferring exactly the
+ * references those paths balance with vrele(coveredvp), and cannot
+ * leave a half state.
+ *
+ * A plain namei crosses trailing mounts and so cannot name a mount
+ * point at all; newpath is looked up with NOCROSSMOUNT, and no vnode
+ * lock is held across a lookup -- lookup locks components of its own
+ * path, which here run through the very vnode newpath named.  The
+ * covered vnode is locked only for checks and bookkeeping, matching
+ * what mount_domount() (attach under the covered vnode's lock) and
+ * dounmount() (detach plus cache_purgevfs of the leaving mount)
+ * assume, and every invariant that an unlock window could invalidate
+ * is revalidated after re-acquiring it.
+ */
+int
+sys_pivot_root(struct lwp *l, const struct sys_pivot_root_args *uap,
+    register_t *retval)
+{
+	/* {
+		syscallarg(const char *) newpath;
+		syscallarg(const char *) putold;
+	} */
+	struct pathbuf *pb;
+	struct nameidata nd;
+	struct mount *mp_new, *mp_old;
+	struct vnode *cvp, *vp_old, *newroot;
+	int error;
+
+	if ((error = kauth_authorize_system(l->l_cred, KAUTH_SYSTEM_CHROOT,
+	    KAUTH_REQ_SYSTEM_CHROOT_CHROOT, NULL, NULL, NULL)) != 0)
+		return error;
+
+	mp_old = rootvnode->v_mount;
+
+	/*
+	 * The mount point that newpath names.  NOCROSSMOUNT stops the
+	 * lookup at the covered vnode instead of crossing into the
+	 * mounted file system; a mount-point vnode keeps v_mount of
+	 * the file system it lives on, which is what pins newpath to
+	 * the current root file system here.
+	 */
+	error = pathbuf_copyin(SCARG(uap, newpath), &pb);
+	if (error)
+		return error;
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | NOCROSSMOUNT, pb);
+	if ((error = namei(&nd)) != 0) {
+		pathbuf_destroy(pb);
+		return error;
+	}
+	pathbuf_destroy(pb);
+	cvp = nd.ni_vp;
+	mp_new = cvp->v_mountedhere;
+	if (cvp->v_type != VDIR || mp_new == NULL ||
+	    cvp->v_mount != mp_old || mp_new == mp_old ||
+	    mp_new->mnt_vnodecovered != cvp) {
+		error = SET_ERROR(EINVAL);
+		goto out_cvp;
+	}
+
+	/*
+	 * A reference on the future root, deliberately unlocked: no
+	 * vnode lock is carried across lookups from here on (mount_root()
+	 * likewise swaps rootvnode with no vnode lock at all).
+	 */
+	error = VFS_ROOT(mp_new, LK_NONE, &newroot);
+	if (error != 0)
+		goto out_cvp;
+
+	/*
+	 * putold, an ordinary directory in the new file system.  Its
+	 * lookup crosses the mount at cvp and lookup locks components
+	 * of its own path, so cvp's lock must be dropped first; the
+	 * reference is kept and the lock retaken below for the
+	 * bookkeeping.
+	 */
+	VOP_UNLOCK(cvp);
+
+	error = namei_simple_user(SCARG(uap, putold),
+	    NSM_FOLLOW_NOEMULROOT, &vp_old);
+	if (error != 0)
+		goto out_newroot;
+	vn_lock(vp_old, LK_EXCLUSIVE | LK_RETRY);
+	if (vp_old->v_type != VDIR || vp_old->v_mount != mp_new ||
+	    vp_old->v_mountedhere != NULL || vp_old == newroot) {
+		error = SET_ERROR(EINVAL);
+		goto out_old;
+	}
+
+	/*
+	 * Retake the mount-point lock and revalidate everything the
+	 * unlock window could have changed: the mount pairing and the
+	 * identity of the root file system.  Ordering is safe against
+	 * the tree's other lockers because no lookup holds a lock from
+	 * one file system while blocking on another.
+	 */
+	error = vn_lock(cvp, LK_EXCLUSIVE | LK_RETRY);
+	if (error != 0)
+		goto out_old;
+	mp_old = rootvnode->v_mount;
+	if (cvp->v_type != VDIR || cvp->v_mountedhere != mp_new ||
+	    mp_new->mnt_vnodecovered != cvp ||
+	    cvp->v_mount != mp_old || mp_new == mp_old) {
+		error = SET_ERROR(EINVAL);
+		goto out_both;
+	}
+
+	/*
+	 * Detach the new root's mount from its mount point, as
+	 * dounmount() does: drop the alias entries that resolve
+	 * through into the mounted file system, then sever the pair.
+	 * The mount's long-lived reference to the covered vnode is
+	 * released by the vrele(cvp) below, reverting the vnode to an
+	 * ordinary directory of the old root.
+	 */
+	cache_purgevfs(mp_new);
+	KASSERT(mp_new->mnt_vnodecovered == cvp);
+	mp_new->mnt_vnodecovered = NULL;
+	cvp->v_mountedhere = NULL;
+
+	/* Attach the old root at putold, as mount_domount() does, and
+	   hand it the reference our lookup of newpath carried; the
+	   dounmount() of the old root later drops it with
+	   vrele(coveredvp). */
+	mp_old->mnt_vnodecovered = vp_old;
+	vp_old->v_mountedhere = mp_old;
+	vref(vp_old);
+
+	/*
+	 * Swap the global root (rootvnode carries one reference, so
+	 * newroot is vref'd for it; the VFS_ROOT reference is the one
+	 * change_root() consumes into cwdi_rdir; see mount_root()).
+	 *
+	 * Release every lock before change_root(): it walks the path
+	 * from the caller's cwd to the new root through the mounts
+	 * we just rearranged -- including getcwd_scandir() on
+	 * directories in it -- and re-locking a vnode this call
+	 * still holds would be the self-recursion class of bug that
+	 * lock() panics on.  The swap above is already consistent.
+	 */
+	vref(newroot);
+	mutex_enter(&proc_lock);
+	vrele(rootvnode);
+	rootvnode = newroot;
+	mutex_exit(&proc_lock);
+
+	vput(vp_old);
+	vput(cvp);
+	vrele(cvp);
+
+	change_root(newroot);
+	return 0;
+
+out_both:
+	vput(vp_old);
+	vput(cvp);
+	return error;
+out_old:
+	vput(vp_old);
+out_newroot:
+	vrele(newroot);
+	vrele(cvp);
+	return error;
+out_cvp:
+	vput(cvp);
+	return error;
+}
+
+/*
  * Common routine for chroot and chdir.
  * XXX "where" should be enum uio_seg
  */

@@ -2486,8 +2486,10 @@ struct sysent sysent[] = {
 		.sy_call = (sy_call_t *)sys_nomodule
 	},		/* 506 = semtimedop */
 	{
-		.sy_call = sys_nosys,
-	},		/* 507 = filler */
+		ns(struct sys_pivot_root_args),
+		.sy_flags = SYCALL_ARG_PTR,
+		.sy_call = (sy_call_t *)sys_pivot_root
+	},		/* 507 = pivot_root */
 	{
 		.sy_call = sys_nosys,
 	},		/* 508 = filler */
