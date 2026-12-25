@@ -337,13 +337,55 @@ proto_rerror(struct puffs_usermount *pu, struct puffs_framebuf *pb,
 	return 0;
 }
 
+/*
+ * Rlerror's ecode is a Linux errno value; map the ones whose numeric
+ * value differs on NetBSD (the rest coincide).  ELOOP is the
+ * dangerous one: Linux 40 would otherwise surface as EMSGSIZE.
+ */
+static uint32_t
+linux_errno2netbsd(uint32_t e)
+{
+
+	switch (e) {
+	case 11:	return EAGAIN;
+	case 36:	return ENAMETOOLONG;
+	case 38:	return ENOSYS;
+	case 39:	return ENOTEMPTY;
+	case 40:	return ELOOP;
+	case 71:	return EPROTO;
+	case 75:	return EOVERFLOW;
+	case 95:	return EOPNOTSUPP;
+	case 110:	return ETIMEDOUT;	/* vio9p(4) synthesizes this */
+	case 114:	return EALREADY;
+	case 115:	return EINPROGRESS;
+	case 116:	return ESTALE;
+	case 122:	return EDQUOT;
+	default:	return e;
+	}
+}
+
 int
 proto_handle_rerror(struct puffs_usermount *pu, struct puffs_framebuf *pb)
 {
 	int rv;
 	uint32_t _errno;
+	uint8_t type = p9pbuf_get_type(pb);
 
-	if (p9pbuf_get_type(pb) != P9PROTO_R_ERROR)
+	/*
+	 * 9P2000.L numeric error: size[4] type[1] tag[2] ecode[4].
+	 * Valid as an answer to any request; every caller funnels
+	 * unexpected reply types through here.
+	 */
+	if (type == P9PROTO_R_L_ERROR) {
+		if (puffs_framebuf_seekset(pb, sizeof(uint32_t) +
+		    sizeof(uint8_t) + sizeof(uint16_t)) == -1)
+			return EPROTO;
+		if (p9pbuf_get_4(pb, &_errno) != 0)
+			return EPROTO;
+		return _errno != 0 ? linux_errno2netbsd(_errno) : EIO;
+	}
+
+	if (type != P9PROTO_R_ERROR)
 		return EPROTO;
 
 	rv = proto_rerror(pu, pb, &_errno);

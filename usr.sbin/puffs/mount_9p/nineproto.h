@@ -83,6 +83,16 @@
  */
 #define P9PROTO_T_L_STATFS	8
 #define P9PROTO_R_L_STATFS	9
+/*
+ * 9P2000.L numeric errors.  Servers answer dotl requests (and, in
+ * dotl mode, others) with Rlerror: size[4] type[1] tag[2] ecode[4],
+ * ecode being a *Linux* errno value.  vio9p(4) also synthesizes
+ * Rlerror (ecode 110 = Linux ETIMEDOUT) when the host stops
+ * answering, so proto_handle_rerror() must decode it for any
+ * outstanding request type.
+ */
+#define P9PROTO_T_L_ERROR	103
+#define P9PROTO_R_L_ERROR	104
 #define P9PROTO_MIN		9PROTO_T_VERSION
 #define P9PROTO_MAX		9PROTO_R_MAX
 

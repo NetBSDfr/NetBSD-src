@@ -119,6 +119,20 @@ struct vio9p_softc {
 #define VIO9P_P_FREE		0
 #define VIO9P_P_INFLIGHT	1
 #define VIO9P_P_REPLIED		2
+
+/*
+ * An INFLIGHT request older than VIO9P_TIMEOUT seconds is considered
+ * dead: a host-side failure (qemu virtio_error() marks the device
+ * broken, or the server process is killed without closing the
+ * device) never completes it, the pool would stay exhausted forever,
+ * and the file server -- the only reader -- would block its puffs
+ * frames indefinitely.  Such requests are failed with a synthesized
+ * Rlerror (9P2000.L error message, type 104, payload ecode[4]).
+ */
+#define VIO9P_TIMEOUT		60
+#define VIO9P_MSG_RLERROR	104
+#define VIO9P_RLERROR_LEN	11	/* hdr(7) + ecode(4) */
+#define VIO9P_LINUX_ETIMEDOUT	110	/* wire ecodes are Linux errno */
 	bus_dmamap_t		sc_map_tx[VIO9P_NREQ];
 	bus_dmamap_t		sc_map_rx[VIO9P_NREQ];
 	char			*sc_buf_tx[VIO9P_NREQ];
@@ -128,6 +142,8 @@ struct vio9p_softc {
 	int			sc_ninflight;
 	int			sc_nreplied;
 	int8_t			*sc_slot2pool;	/* cookie slot -> pool idx */
+	u_int			sc_deadline[VIO9P_NREQ];
+	bool			sc_synth[VIO9P_NREQ];
 	unsigned int		sc_vqnum;
 
 	kcondvar_t		sc_wait;
@@ -288,6 +304,46 @@ vio9p_pump(struct vio9p_softc *sc)
 	}
 }
 
+/*
+ * Fail requests that have been INFLIGHT longer than VIO9P_TIMEOUT
+ * seconds: complete them with a synthesized Rlerror carrying
+ * ETIMEDOUT.  The virtqueue descriptor remains owned by the device;
+ * if it ever completes, the stale reply is discarded by the tag check
+ * in vio9p_pump(), exactly like a previous session's leftovers.  A
+ * late genuine reply for a *newer* request on the same pool slot
+ * would additionally need the tag to have wrapped through all 2^16
+ * values in the meantime -- the tag check makes even that benign.
+ * The synthesized message is built at delivery time in vio9p_read():
+ * the DMA-visible rx buffer belongs to the device and must not be
+ * rewritten here.  Caller holds sc_lock.
+ */
+static void
+vio9p_reap_timeouts(struct vio9p_softc *sc)
+{
+	u_int now;
+	int i, nreaped;
+
+	now = time_uptime;
+	nreaped = 0;
+	for (i = 0; i < VIO9P_NREQ; i++) {
+		if (sc->sc_pstate[i] != VIO9P_P_INFLIGHT)
+			continue;
+		if (now < sc->sc_deadline[i])
+			continue;
+		sc->sc_pstate[i] = VIO9P_P_REPLIED;
+		sc->sc_synth[i] = true;
+		sc->sc_replen[i] = VIO9P_RLERROR_LEN;
+		KASSERT(sc->sc_ninflight > 0);
+		sc->sc_ninflight--;
+		sc->sc_nreplied++;
+		nreaped++;
+	}
+	if (nreaped != 0)
+		log(LOG_ERR, "%s: %d request(s) timed out after %us;"
+		    " failing with ETIMEDOUT\n", device_xname(sc->sc_dev),
+		    nreaped, (unsigned)VIO9P_TIMEOUT);
+}
+
 static int
 vio9p_read(struct file *fp, off_t *offp, struct uio *uio,
     kauth_cred_t cred, int flags)
@@ -338,7 +394,20 @@ vio9p_read(struct file *fp, off_t *offp, struct uio *uio,
 				break;
 		if (i < VIO9P_NREQ) {
 			len = sc->sc_replen[i];
-			memcpy(sc->sc_stage, sc->sc_buf_rx[i], len);
+			if (sc->sc_synth[i]) {
+				uint32_t elen = htole32(VIO9P_RLERROR_LEN),
+					 ecode = htole32(VIO9P_LINUX_ETIMEDOUT);
+				uint16_t stag = htole16(sc->sc_itag[i]);
+				uint8_t typ = VIO9P_MSG_RLERROR;
+
+				memcpy(sc->sc_stage, &elen, 4);
+				memcpy((char *)sc->sc_stage + 4, &typ, 1);
+				memcpy((char *)sc->sc_stage + 5, &stag, 2);
+				memcpy((char *)sc->sc_stage + 7, &ecode, 4);
+				sc->sc_synth[i] = false;
+			} else {
+				memcpy(sc->sc_stage, sc->sc_buf_rx[i], len);
+			}
 			sc->sc_pstate[i] = VIO9P_P_FREE;
 			sc->sc_nreplied--;
 			sc->sc_buf_rx_len = len;
@@ -348,6 +417,8 @@ vio9p_read(struct file *fp, off_t *offp, struct uio *uio,
 			DLOG("reply len %d pool %d", len, i);
 			goto consume;
 		}
+
+		vio9p_reap_timeouts(sc);
 
 		if (sc->sc_ninflight == 0) {
 			/* nothing requested (or session torn down) */
@@ -414,6 +485,7 @@ vio9p_write(struct file *fp, off_t *offp, struct uio *uio,
 	 * generates.
 	 */
 	vio9p_pump(sc);
+	vio9p_reap_timeouts(sc);
 	for (i = 0; i < VIO9P_NREQ; i++)
 		if (sc->sc_pstate[i] == VIO9P_P_FREE) {
 			pool = i;
@@ -422,6 +494,14 @@ vio9p_write(struct file *fp, off_t *offp, struct uio *uio,
 	if (pool == -1) {
 		DLOG("pool full, inflight %d replied %d",
 		    sc->sc_ninflight, sc->sc_nreplied);
+		/*
+		 * No FREE slot, but timed-out requests became REPLIED
+		 * above: wake the reader (the server) so it drains the
+		 * synthesized errors, recycles the slots and retries
+		 * the write on the next EVFILT_WRITE edge.
+		 */
+		if (sc->sc_nreplied > 0)
+			selnotify(&sc->sc_sel, 0, 1);
 		error = EAGAIN;
 		goto out;
 	}
@@ -466,7 +546,9 @@ vio9p_write(struct file *fp, off_t *offp, struct uio *uio,
 	 * the slot mapped and tagged.
 	 */
 	sc->sc_itag[pool] = tag;
+	sc->sc_synth[pool] = false;
 	sc->sc_pstate[pool] = VIO9P_P_INFLIGHT;
+	sc->sc_deadline[pool] = time_uptime + VIO9P_TIMEOUT;
 	sc->sc_ninflight++;
 	virtio_enqueue_commit(vsc, vq, slot, true);
 
@@ -505,8 +587,10 @@ vio9p_close(struct file *fp)
 	if (sc->sc_gen == mygen) {
 		sc->sc_buf_rx_len = 0;
 		sc->sc_buf_rx_offset = 0;
-		for (i = 0; i < VIO9P_NREQ; i++)
+		for (i = 0; i < VIO9P_NREQ; i++) {
 			sc->sc_pstate[i] = VIO9P_P_FREE;
+			sc->sc_synth[i] = false;
+		}
 		sc->sc_ninflight = 0;
 		sc->sc_nreplied = 0;
 		memset(sc->sc_slot2pool, -1, sc->sc_vqnum);
