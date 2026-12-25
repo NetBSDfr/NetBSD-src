@@ -1726,12 +1726,20 @@ change_root(struct vnode *vp)
  *  - putold must be a plain, unmounted directory inside the new
  *    root file system (not the new root itself); the old root is
  *    attached there.
- *  - only the calling process's root and cwd follow the swap
- *    (change_root(), like Linux); other processes keep reaching
- *    the old root through putold.  Processes naming the mount
- *    point or a directory under putold as their cwd are not
- *    adjusted: the intended caller is early init(8), with no
- *    other activity yet.
+ *  - the calling process's root and cwd follow the swap via
+ *    change_root(), which materializes an explicit root (it is
+ *    chroot's helper: the caller is afterwards chrooted to the new
+ *    root).  Other processes hold no root reference at all unless
+ *    something chrooted them: namei fetches rootvnode live for
+ *    cwdi_rdir == NULL (vfs_lookup.c), so every default-root
+ *    process follows the swap automatically -- root relocates
+ *    globally.  Per-process cwd is a concrete reference and is not
+ *    adjusted: a process whose cwd is the old root keeps it,
+ *    reachable under putold.  Long-lived services (a puffs server)
+ *    additionally pin whatever their text, fds and device nodes
+ *    live on; the intended sequence is switch_root discipline --
+ *    start them on the new root's side, or hand over before
+ *    starting them.
  *  - no init(8) or namespace restriction; privileged (the
  *    chroot kauth right) only.
  *
