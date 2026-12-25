@@ -491,6 +491,17 @@ If a feature genuinely needs a -current-only API, backport the
 smallest MI piece in its own commit and say so in the message — don't
 compile against a header that isn't there.
 
+### Mount-point and root-lookup traps (hard-won building pivot_root, 2026-12)
+
+| Don't assume | Behavior here | Do instead |
+|---|---|---|
+| `namei_simple_user` / `NSM_FOLLOW_*` can name a mount point | every lookup crosses trailing mounts; the covered vnode is never returned (`NSM_FOLLOW_KEEPMOUNT` is a -current flag, absent here) | `NDINIT(..., FOLLOW \| LOCKLEAF \| NOCROSSMOUNT, pb)`; the mount is then `vp->v_mountedhere` |
+| a held vnode lock is safe across a later lookup | lookup locks components of its own path, and vnode locks here are rw-locks: re-locking on the same lwp panics `rw_vector_enter: locking against myself` | drop locks before lookups that can traverse the held vnode; retake, then revalidate every invariant the unlock window allowed to change |
+| `change_root()` is a pointer swap | it walks cwd→new root (`vn_isunder` → `getcwd_common`, can `getcwd_scandir` and lock directories) | release all vnode locks before calling it; the mount bookkeeping is already consistent by then |
+| detaching a mount needs `cache_purge(coveredvp)` | stale entries are those resolving *through* the mount, not entries of the covered vnode | `cache_purgevfs(mp)` (dounmount's op); attach needs no purge |
+| root+mounted-root vnodes may be locked together | lookup's cross-mount path takes `VFS_ROOT(mp, LK_NONE)` precisely to avoid two-filesystem lock hold | carry a root *reference*, not a lock; `mount_root()` swaps `rootvnode` with no vnode lock at all |
+| `pivot_root` moves only the caller (Linux man page) | `cwdi_rdir` is NULL unless something chrooted (`vfs_mountroot` leaves it so) and namei fetches `rootvnode` live — moving `rootvnode` relocates every default-root process | document the global relocation; explicit-rdir/cwd processes keep the old fs, reachable via putold |
+
 ## 11. Build and validate
 
 - x86/evbarm: `./build.sh -T obj/tooldir -m amd64 -u -U kernel=SMOL`
