@@ -491,6 +491,22 @@ puffs9p_node_read(struct puffs_usermount *pu, void *opc, uint8_t *buf,
 	size_t nread;
 
 	nread = 0;
+
+	/*
+	 * The kernel reads a vnode without a prior VN_OPEN when the
+	 * exec loader loads an ELF interpreter or a PT_INTERP, and
+	 * when an mmap'd page is faulted in.  Establish the read fid
+	 * on demand; same walk-open as puffs9p_node_open().
+	 */
+	if (p9n->fid_read == P9P_INVALFID) {
+		p9pfid_t nfid = NEXTFID(p9p);
+		if ((rv = proto_cc_open(pu, p9n->fid_base, nfid,
+		    P9PROTO_OMODE_READ)) != 0) {
+			RETURN(rv);
+		}
+		p9n->fid_read = nfid;
+	}
+
 	while (*resid > 0 && (uint64_t)(offset+nread) < pn->pn_va.va_size) {
 		tag = NEXTTAG(p9p);
 		p9pbuf_put_1(pb, P9PROTO_T_READ);
