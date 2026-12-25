@@ -1866,6 +1866,23 @@ sys_pivot_root(struct lwp *l, const struct sys_pivot_root_args *uap,
 	vref(vp_old);
 
 	/*
+	 * Relabel both mounts so the table describes the tree as it
+	 * now stands: the new root reads as "/" and the old root as
+	 * the directory it is parked in.  umount(8) and friends match
+	 * against f_mntonname, so without this the old root stays
+	 * listed at its stale "/" placeholder and cannot be unmounted
+	 * by name, and the new root would still advertise its
+	 * pre-pivot mount point.  set_statvfs_info() writes the same
+	 * field unsynchronized at mount time; this is the only other
+	 * writer.  The old root's label is rendered after the swap
+	 * below, from its covered vnode through the new root: putold
+	 * is necessarily named through the old root ("/mnt9p/.oldroot"
+	 * style), which is not where the mount lives once the swap is
+	 * done.
+	 */
+	strlcpy(mp_new->mnt_stat.f_mntonname, "/", MNAMELEN);
+
+	/*
 	 * Swap the global root (rootvnode carries one reference, so
 	 * newroot is vref'd for it; the VFS_ROOT reference is the one
 	 * change_root() consumes into cwdi_rdir; see mount_root()).
@@ -1881,11 +1898,47 @@ sys_pivot_root(struct lwp *l, const struct sys_pivot_root_args *uap,
 	mutex_enter(&proc_lock);
 	vrele(rootvnode);
 	rootvnode = newroot;
+
+	/*
+	 * Move the root marker together with the root.  mount_root()
+	 * sets MNT_ROOTFS on the boot root and nothing ever clears
+	 * it, so the parked old mount would carry it forever and
+	 * sys_unmount() -- which refuses any MNT_ROOTFS mount with
+	 * EINVAL -- would deny unmounting the old root for the rest
+	 * of the system's life, defeating the point of parking it.
+	 * Conversely pivot_root's swap does not pass through
+	 * mount_root(), so without the mirror the new root would sit
+	 * unguarded behind that same gate.
+	 */
+	mp_old->mnt_flag &= ~MNT_ROOTFS;
+	mp_new->mnt_flag |= MNT_ROOTFS;
+
 	mutex_exit(&proc_lock);
 
 	vput(vp_old);
 	vput(cvp);
 	vrele(cvp);
+
+	/*
+	 * The old root's true post-pivot address: the path its
+	 * covered vnode has under the new root, rendered lockless
+	 * exactly as sys_getcwd() would -- every vnode lock is
+	 * dropped here and the mount holds the vnode reference.
+	 * On failure (ELOOP, ENAMETOOLONG, a failed cold scandir)
+	 * the label simply keeps its previous value; bookkeeping
+	 * must not fail a completed pivot.
+	 */
+	{
+		char *path = PNBUF_GET();
+		char *bp = path + MAXPATHLEN;
+
+		*--bp = '\0';
+		if (getcwd_common(mp_old->mnt_vnodecovered, rootvnode,
+		    &bp, path, MAXPATHLEN / 2, 0, l) == 0)
+			strlcpy(mp_old->mnt_stat.f_mntonname, bp,
+			    MNAMELEN);
+		PNBUF_PUT(path);
+	}
 
 	change_root(newroot);
 	return 0;
