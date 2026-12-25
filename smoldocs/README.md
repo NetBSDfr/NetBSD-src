@@ -10,6 +10,12 @@ state lives in the handoff documents instead.
 
 ## Index
 
+- `kernel-contribution-guide.md` — the law for kernel work in this
+  fork: KNF digest, license tiers, autoconf/driver skeleton, `files.*`
+  grammar, SMOL-config gating rules, per-API reference with the
+  this-tree-vs--current trap table, commit conventions, pre-submission
+  checklist. Written 2026-12-24 from `share/misc/style` + `sys/`.
+
 - `evolution-drm-native-context.md` — replacing virgl with DRM
   **native context** (native radeonsi/radv in guest, host-driver
   ioctls over the virtqueue): why, what upstream requires, the
