@@ -30,6 +30,7 @@
  */
 
 #include <sys/cdefs.h>
+#include <sys/mman.h>
 #ifndef lint
 __RCSID("$NetBSD: ninepuffs.c,v 1.35 2025/03/10 21:21:20 riastradh Exp $");
 #endif /* !lint */
@@ -322,6 +323,23 @@ main(int argc, char *argv[])
 	if (detach)
 		if (puffs_daemon(pu, 1, 1) == -1)
 			err(1, "puffs_daemon");
+
+	/*
+	 * Pin the serving working set.  If any of this process's text
+	 * or heap pages live on a filesystem that later dies (for
+	 * example a server exec'd from another p9 export), a cold-code
+	 * refault turns into an unfixable fetch fault and the server
+	 * takes SEGV/ILL at userret; see smoldocs
+	 * p9_improvement_smolBSD.md section 7.1.  Placement of the
+	 * binary is the real fix; this is the belt.  Failure (for
+	 * instance RLIMIT_MEMLOCK) only downgrades the belt, so warn
+	 * and continue.  Runs after puffs_daemon()'s detach, in the
+	 * final serving process: MCL_CURRENT takes the already-mapped
+	 * text, libraries and heap (including libpuffs' getcontext()
+	 * stack), MCL_FUTURE takes later growth.
+	 */
+	if (mlockall(MCL_CURRENT | MCL_FUTURE) == -1)
+		warn("mlockall");
 
 	if (puffs_mount(pu, argv[1], mntflags, pn_root) == -1)
 		err(1, "puffs_mount");
