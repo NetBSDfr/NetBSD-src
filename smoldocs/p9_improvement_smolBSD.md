@@ -400,3 +400,96 @@ lever for bulk payloads, which is what real file syncing does.
 
 A whole `test.sh` (all of §3) now finishes in ~50 s of guest time,
 down from a run that used to take minutes before caching existed.
+
+---
+
+## 7. Server death at root-on-9p (the B5b campaign)
+
+root-on-9p means a userspace puffs server (`mount_9p`) serves `/`.
+The hostile test: while two p9 sessions are up (A on `/mnts`, B on
+`/mnt9p`, which becomes `/` after pivot), `kill` server A. Family
+symptom, +1.0–1.1 s later: every userland process frozen (baseline)
+or an alive-but-dead console drowning in `Process (pid 1) got sig 11`
+(tens of thousands of lines). Root-caused with ten probe kernels
+(`DIAGUNMOUNT` scaffolding, deliberately never committed) and one
+userland signal-tracer build; every claim below has a boot record.
+
+### 7.1 The server's executable must not live on any served mount
+
+**Symptom.** Killing A kills B ~1.05 s later — not from I/O on a dead
+transport, but a fatal signal (SIGSEGV, or SIGILL when only the
+binary's *layout* changed) landing exactly on the next serviced
+request. A SIGSEGV handler inside the traced binary printed zero
+bytes: it died fetching its own first instruction.
+
+**Cause.** B's text pages were demand-paged *through A's mount*
+(B was exec'd from `/mnts/sbin/mount_9p`). When A dies, `/mnts` is
+force-unmounted; pages of B's binary not yet resident become
+unpageable forever. B keeps serving from resident code until the
+first *cold* code path runs (the sleep-exit servicing was the
+reproducible trigger), the fetch fails, and the signal is posted at
+userret. SEGV vs ILL is which fault shape the dead object produces
+(fault vs garbage-filled fetch) — hence layout-dependence.
+
+**Fix.** Placement: the server binary — and everything it or init
+execs after the pivot — comes from the RAM disk, never from a served
+export. Boot-verified: after kill-A, B idles `kqueue`-serving, init
+runs its degradation path to completion, zero signals, the boot log
+is 1.2k lines instead of 500k. Optional belt: `mlockall` in
+mount_9p. (Generalised: a filesystem's servant must not be a client
+of the filesystem's own liveness chain.)
+
+### 7.2 `coredump()` self-LOOKUP — the actual deadlock
+
+**Symptom.** With the server's cwd on its own mount, B's death does
+not kill B, it *hangs* B: exactly one LOOKUP (optype 0) sits enqueued
+on the dead server's own `touser` queue; nothing can ever serve it.
+The probe chain: `vn_open → namei → namei_tryemulroot → lookup_once →
+VOP_LOOKUP → puffs_vnop_lookup`, deeper frames `coredump+0x363 ←
+sigexit ← postsig ← lwp_userret`.
+
+**Cause.** The fatal signal's default action is terminate-with-core:
+`sigexit → coredump()` opens the core file. The default name,
+`kern.defcorename = "%n.core"`, is a **relative** path — resolved
+against the process cwd, which for a daemonised puffs server is
+exactly the export it serves (`puffs_daemon(pu, 1, 1)` keeps the
+inherited cwd). The LOOKUP enters the server's own message queue
+while the server is inside the call. Deadlock, and every other user
+process chains behind it.
+
+**Fix.** Don't die (7.1). Independently: keep server cwd off its own
+mount, disable the dump (`ulimit -c 0`) or pin `kern.defcorename` to
+an absolute path on a local fs. Kernel hardening worth upstreaming:
+a self-call guard in `puffs_msg_enqueue` returning `EDEADLK` when the
+request targets the calling server's mount.
+
+### 7.3 Live-root autounmount → init livelock
+
+**Symptom.** With cwd off-export (7.2 evaded), B exits "cleanly"
+and the machine becomes catatonic: `dounmount: enter /` completes,
+then init SIGSEGVs forever at ~10 k lines/s, never reaching `exit1`
+(zero hits at the exit1-entry probe).
+
+**Cause.** B's `exit1` fd-teardown drops the last references to the
+mount B served; the kernel autounmounts the **live root** (the
+unmount machinery itself is innocent — completes under
+DIAGNOSTIC+LOCKDEBUG with every step traced). init's own text and
+script pages live on that mount; every re-fault faults. The
+DIAGNOSTIC-only `pid <= 1` guard in `postsig` *swallows* init's
+SIGSEGVs, converting a panic into an infinite livelock.
+
+**Fix.** Unreachable once servers don't die; the structural fix is
+kernel policy (autounmount should not rip out a mounted-on root
+during ordinary process teardown) and ultimately an in-kernel p9
+client, which deletes the whole server-at-root class.
+
+### 7.4 Honest scope
+
+Placement (7.1) covers the auxiliary-server-loss class verified on
+the rig. It does **not** cover the product threat that matters more:
+the host cutting B's own backend (`vio9p0` dies) — B gets EIO on its
+transport, exits via the framev error path, and 7.3 reopens. That
+scenario belongs to the kernel policy item above and to the in-kernel
+p9 client. Belts considered but not mandatory: `mlockall`, absolute
+`kern.defcorename`, `ulimit -c 0` for servers, puffs `EDEADLK`
+self-guard.
