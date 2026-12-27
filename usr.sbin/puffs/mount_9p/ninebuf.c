@@ -77,16 +77,30 @@ int
 p9pbuf_read(struct puffs_usermount *pu, struct puffs_framebuf *pb,
 	int fd, int *done)
 {
+	struct puffs9p *p9p = puffs_getspecific(pu);
 	void *win;
 	ssize_t n;
 	size_t howmuch, winlen;
+	uint32_t framelen;
 	int lenstate;
 
  the_next_level:
 	if ((lenstate = (CUROFF(pb) < 4)))
 		howmuch = 4 - CUROFF(pb);
-	else
-		howmuch = p9pbuf_get_len(pb) - CUROFF(pb);
+	else {
+		/*
+		 * A frame is at least size[4] type[1] tag[2] and must
+		 * not exceed the negotiated msize.  Without this check a
+		 * bogus length field either makes p9pbuf_get_type() and
+		 * p9pbuf_get_tag() read uninitialized bytes -- mismatched
+		 * tags attribute a response to the wrong request -- or
+		 * makes us allocate and receive up to 4GB in one frame.
+		 */
+		framelen = p9pbuf_get_len(pb);
+		if (framelen < 7 || framelen > p9p->maxreq)
+			return EPROTO;
+		howmuch = framelen - CUROFF(pb);
+	}
 
 	if (puffs_framebuf_reserve_space(pb, howmuch) == -1)
 		return errno;

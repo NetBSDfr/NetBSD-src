@@ -206,7 +206,10 @@ puffs9p_node_readdir(struct puffs_usermount *pu, void *opc, struct dirent *dent,
 		goto out;
 	}
 
-	p9pbuf_get_4(pb, &count);
+	if ((rv = p9pbuf_get_4(pb, &count))) {
+		releasedf(pu, dfp);
+		goto out;
+	}
 
 	/*
 	 * if count is 0, assume we at end-of-dir.  dfp is no longer
@@ -226,6 +229,14 @@ puffs9p_node_readdir(struct puffs_usermount *pu, void *opc, struct dirent *dent,
 			 * come back for some strange reason, we'll just
 			 * regen it.
 			 */
+			releasedf(pu, dfp);
+			goto out;
+		}
+
+		if (statsize > count) {
+			/* server declared more stat than the R_READ
+			   count holds; the rest cannot be framed */
+			rv = EPROTO;
 			releasedf(pu, dfp);
 			goto out;
 		}
@@ -487,7 +498,7 @@ puffs9p_node_read(struct puffs_usermount *pu, void *opc, uint8_t *buf,
 	AUTOVAR(pu);
 	struct puffs_node *pn = opc;
 	struct p9pnode *p9n = pn->pn_data;
-	uint32_t count;
+	uint32_t chunk, count;
 	size_t nread;
 
 	nread = 0;
@@ -513,7 +524,8 @@ puffs9p_node_read(struct puffs_usermount *pu, void *opc, uint8_t *buf,
 		p9pbuf_put_2(pb, tag);
 		p9pbuf_put_4(pb, p9n->fid_read);
 		p9pbuf_put_8(pb, offset+nread);
-		p9pbuf_put_4(pb, MIN((uint32_t)*resid,p9p->maxreq-24));
+		chunk = MIN((uint32_t)*resid, p9p->maxreq-24);
+		p9pbuf_put_4(pb, chunk);
 		GETRESPONSE(pb);
 
 		if (p9pbuf_get_type(pb) != P9PROTO_R_READ) {
@@ -521,7 +533,20 @@ puffs9p_node_read(struct puffs_usermount *pu, void *opc, uint8_t *buf,
 			break;
 		}
 
-		p9pbuf_get_4(pb, &count);
+		if ((rv = p9pbuf_get_4(pb, &count)))
+			break;
+
+		/*
+		 * count bytes are copied verbatim into the caller's
+		 * buffer, which has at most chunk bytes left here.
+		 * A server claiming more than we requested is a
+		 * protocol error, not a license to overrun.
+		 */
+		if (count > chunk) {
+			rv = EPROTO;
+			break;
+		}
+
 		if ((rv = p9pbuf_read_data(pb, buf + nread, count)))
 			break;
 
@@ -570,14 +595,26 @@ puffs9p_node_write(struct puffs_usermount *pu, void *opc, uint8_t *buf,
 			break;
 		}
 
-		p9pbuf_get_4(pb, &count);
-		*resid -= count;
-		nwrite += count;
+		if ((rv = p9pbuf_get_4(pb, &count)))
+			break;
 
-		if (count != chunk) {
+		/*
+		 * Only account for count once it is proven sane; a
+		 * bogus count would wrap *resid around and the next
+		 * iteration would write past the source buffer.
+		 */
+		if (count > chunk) {
 			rv = EPROTO;
 			break;
 		}
+
+		*resid -= count;
+		nwrite += count;
+
+		/* short R_WRITE is legal; report a partial write
+		   instead of failing the whole request */
+		if (count < chunk)
+			break;
 
 		p9pbuf_recycleout(pb);
 	}

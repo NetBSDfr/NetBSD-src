@@ -100,7 +100,13 @@ p9p_handshake(struct puffs_usermount *pu,
 	if (maxreq < P9P_MINREQLEN)
 		errx(1, "server request length below minimum accepted: "
 		    "%d vs. %d", P9P_MINREQLEN, maxreq);
-	p9p->maxreq = maxreq;
+	/*
+	 * Effective msize is min(ours, server's).  Blindly adopting
+	 * the server value would let the server inflate p9p->maxreq
+	 * and with it the frame length bound in p9pbuf_read().
+	 */
+	if (maxreq < p9p->maxreq)
+		p9p->maxreq = maxreq;
 
 	if (p9pbuf_get_str(pb, &str, &strsize))
 		errx(1, "server invalid response: no version");

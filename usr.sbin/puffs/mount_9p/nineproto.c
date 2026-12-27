@@ -148,14 +148,14 @@ gid2gstr(gid_t gid)
 
 #define GETFIELD(a,b,unitsize)						\
 do {									\
-	if (size < unitsize) return EPROTO;				\
-	if ((rv = (a(pb, b)))) return rv;				\
+	if (size < unitsize) { rv = EPROTO; goto outbad; }		\
+	if ((rv = (a(pb, b)))) goto outbad;				\
 	size -= unitsize;						\
 } while (/*CONSTCOND*/0)
 #define GETSTR(val,strsize)						\
 do {									\
-	if ((rv = p9pbuf_get_str(pb, val, strsize))) return rv;		\
-	if (*strsize > size) return EPROTO;				\
+	if ((rv = p9pbuf_get_str(pb, val, strsize))) goto outbad;	\
+	if (*strsize > size) { rv = EPROTO; goto outbad; }		\
 	size -= *strsize;						\
 } while (/*CONSTCOND*/0)
 int
@@ -163,11 +163,12 @@ proto_getstat(struct puffs_usermount *pu, struct puffs_framebuf *pb, struct vatt
 	char **name, uint16_t *rs)
 {
 	struct puffs9p *p9p = puffs_getspecific(pu);
-	char *uid, *gid;
+	char *uid = NULL, *gid = NULL;
 	struct qid9p qid;
 	uint64_t flen;
 	uint32_t rdev, mode, atime, mtime;
 	uint16_t size, v16;
+	size_t endoff;
 	int rv;
 
 	/* check size */
@@ -175,6 +176,12 @@ proto_getstat(struct puffs_usermount *pu, struct puffs_framebuf *pb, struct vatt
 		return rv;
 	if (puffs_framebuf_remaining(pb) < size)
 		return ENOBUFS;
+
+	if (name)
+		*name = NULL;
+
+	/* byte offset just past this stat record on the wire */
+	endoff = puffs_framebuf_telloff(pb) + size;
 
 	if (rs)
 		*rs = size+2; /* compensate for size field itself */
@@ -201,7 +208,9 @@ proto_getstat(struct puffs_usermount *pu, struct puffs_framebuf *pb, struct vatt
 	vap->va_uid = ustr2uid(uid);
 	vap->va_gid = gstr2gid(gid);
 	free(uid);
+	uid = NULL;
 	free(gid);
+	gid = NULL;
 	qid2vattr(vap, &qid);
 
 	/* some defaults */
@@ -230,7 +239,28 @@ proto_getstat(struct puffs_usermount *pu, struct puffs_framebuf *pb, struct vatt
 			vap->va_gid = n_gid;
 	}
 
+	/*
+	 * Framing guarantee: GETFIELD and GETSTR never consume more
+	 * than the declared size, but a server may declare more than
+	 * we consume (e.g. 9P2000.L padding parsed by legacy code).
+	 * Reposition to the record boundary so that following records
+	 * -- readdir in particular -- stay aligned.
+	 */
+	if (puffs_framebuf_seekset(pb, endoff) == -1) {
+		rv = errno;
+		goto outbad;
+	}
+
 	return 0;
+
+outbad:
+	if (name != NULL && *name != NULL) {
+		free(*name);
+		*name = NULL;
+	}
+	free(uid);
+	free(gid);
+	return rv;
 }
 
 /*
