@@ -297,8 +297,16 @@ EACCES-class errors, zero hangs, automatic recovery on restore. So
 fault injection must target below-root identity (subdir mv, chmod) —
 or kill the server process, which `-fsdev local` cannot do since the
 fsdev lives inside qemu; genuine server-death semantics are TCP-lane
-only. Records: `safety-fi-*` (smolBSD rig logs); row contracts and the
-TCP fault server live in the p9 safety-suite spec (`fuzz/rows.md` +
+only. Records (all verdict=PASS, smolBSD rig logs):
+`safety-fi-mv-20261227-1117` (silent — root pinned by dirfd, the change
+detector), `-fi-chmod-1124` (fast EACCES below root, auto-recover),
+`-fi-subdir-read-1133` and `-fi-subdir-write-1137` (visible and
+*localized* in both directions: the read-fault row left the writer
+60/60 clean, the write-fault row left the reader 17/17 correct-hash,
+every recorded-good file re-hashed intact after restore). Zero data
+loss, zero hangs, zero daemon deaths across the whole series — the
+shipped stack's (mount_9p 23cf65bd, kernel #59) honest-failure behavior
+is clean. Row contracts and the TCP fault server (`fuzz/rows.md` +
 `fuzz/fuzzsrv.py`, currently /tmp/intercom/p9-verify scratch, to be
 versioned with the suite's results).
 
