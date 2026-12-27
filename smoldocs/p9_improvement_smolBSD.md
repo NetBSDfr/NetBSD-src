@@ -326,7 +326,17 @@ paid full protocol cost per operation. A `stat` of every file in a
 each one an interrupt — with zero caching, even `ls` twice in one
 second did twice the work. Two levers, both shipped this round.
 
-### 6.1 Attribute caching with a TTL (decision reversal)
+**Status (2026-12-27):** the TTL-cache + 128 KB-msize round described
+in §6.1–6.2 was reverted the same week (`fffb8361bf7`) — TTL made
+vnodes reclaimable while readdir dir-fids were open, firing the
+reclaim assert and killing the daemon. That exact blocker has since
+been fixed (`de0a74e3a04` clunks surviving dirfids instead of
+asserting), so the design notes below remain a safe base for the A3
+re-design. Shipped stack today: uncached, msize 16 K both sides,
+readlink 22/23 kept. Current numbers: `perf-baseline{,2}-20261227`
+and the §6.4 status note.
+
+### 6.1 Attribute caching with a TTL (decision reversal; since reverted)
 
 §5 used to say "no attr caching (staleness > speed)". That was right
 when there was nothing to tune; there now is. mount_9p sets
@@ -338,7 +348,8 @@ host-side changes is now bounded and *chosen*: 1 second, by default,
 down from "forever, in the old mirror code" and up from "nothing".
 A mount-time print states the effective TTL and msize.
 
-### 6.2 msize 16 KB → 128 KB
+### 6.2 msize 16 KB → 128 KB (since reverted; note: client now also
+min-caps the server's echoed msize — validate-counts patch)
 
 `P9P_DEFREQLEN` (client) and `VIO9P_MAX_REQLEN` (kernel) move
 together: one 128 KB READ replaces eight 16 KB ones. The kernel pool
@@ -398,8 +409,19 @@ invisible at this scale — every bench number is round-trip
 latency, and QEMU's fsdev is a local directory — but it is the
 lever for bulk payloads, which is what real file syncing does.
 
+**Status note (2026-12-27):** every number in this section was
+measured with the attr-cache stack (`fedcb2a8286`), which was
+reverted two days later (`fffb8361bf7`) and exists in no shipped
+binary; warm passes now cost the same as cold. The current
+baselines are the `perf-baseline{,2}-20261227` runs: stat ≈1.3 ms/op
+(±10%), single-thread ceiling ≈880 stat-ops/s, parallel metadata
+−18–20% (one daemon, confirmed twice), bulk write 28.6 MB/s vs
+tmpfs 114 / ffs 200. The table stays as a record of what client-side
+attr caching bought — keep it in mind for the A3 re-design.
+
 A whole `test.sh` (all of §3) now finishes in ~50 s of guest time,
-down from a run that used to take minutes before caching existed.
+down from a run that used to take minutes before caching existed
+(also a caching-era figure).
 
 ---
 
