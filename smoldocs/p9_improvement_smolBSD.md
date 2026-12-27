@@ -287,6 +287,21 @@ cat /mnt/nope                                         # was: Protocol error
 stat -f 'uid=%u gid=%g perm=%p' /mnt/hostfile         # was: wrong fields
 ```
 
+**Failure visibility on this rig** (measured 2026-12-27, qemu 11.0.2
+`-fsdev local,security_model=none`): the fsdev pins the export *root*
+by descriptor — renaming the top directory away (or rmdir'ing it, the
+fd keeps it alive) is permanently invisible to the live mount. Every
+path *below* the root, however, is resolved per operation: chmod 000
+on the export root makes creates and reads fail instantly with
+EACCES-class errors, zero hangs, automatic recovery on restore. So
+fault injection must target below-root identity (subdir mv, chmod) —
+or kill the server process, which `-fsdev local` cannot do since the
+fsdev lives inside qemu; genuine server-death semantics are TCP-lane
+only. Records: `safety-fi-*` (smolBSD rig logs); row contracts and the
+TCP fault server live in the p9 safety-suite spec (`fuzz/rows.md` +
+`fuzz/fuzzsrv.py`, currently /tmp/intercom/p9-verify scratch, to be
+versioned with the suite's results).
+
 ---
 
 ## 4. Shipping (how the fixes reach a guest)
