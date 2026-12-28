@@ -43,6 +43,64 @@ __KERNEL_RCSID(0, "$NetBSD: virtgpu_gem.c,v 1.3 2021/12/18 23:45:45 riastradh Ex
 #include <drm/drm_gem_shmem_helper.h>
 
 static int
+virtio_gpu_vram_uvm_fault(struct uvm_faultinfo *ufi, vaddr_t vaddr,
+    struct vm_page **pps, int npages, int centeridx, vm_prot_t access_type,
+    int flags)
+{
+	struct vm_map_entry *entry = ufi->entry;
+	struct uvm_object *const uobj = entry->object.uvm_obj;
+	struct drm_gem_object *const gem_obj = container_of(uobj,
+	    struct drm_gem_object, gemo_uvmobj);
+	struct virtio_gpu_object *const bo = gem_to_virtio_gpu_obj(gem_obj);
+	struct virtio_gpu_object_vram *const vram = to_virtio_gpu_vram(bo);
+	const paddr_t pbase = (paddr_t)vram->vram_node.start;
+	voff_t curr_offset;
+	vaddr_t curr_va;
+	int lcv;
+
+	if (UVM_ET_ISCOPYONWRITE(entry))
+		return EIO;
+
+	/*
+	 * No struct vm_page backing: the host-visible region is ordinary
+	 * guest physical RAM made shared by the device (virtio SHM cap,
+	 * qemu virtio-gpu hostmem=), entered straight from its address.
+	 * virtio_gpu_mode_dumb_mmap() has already waited for the
+	 * RESOURCE_MAP_BLOB response, so the host mapping exists.
+	 */
+	if (vram->map_state != VIRTIO_GPU_VRAM_STATE_OK)
+		return EIO;
+
+	curr_offset = entry->offset + (vaddr - entry->start);
+	curr_va = vaddr;
+	for (lcv = 0; lcv < npages; lcv++, curr_offset += PAGE_SIZE,
+	    curr_va += PAGE_SIZE) {
+		vm_prot_t mapprot;
+
+		if ((flags & PGO_ALLPAGES) == 0 && lcv != centeridx)
+			continue;
+		if (pps[lcv] == PGO_DONTCARE)
+			continue;
+		if (curr_offset >= gem_obj->size)
+			return EIO;
+
+		mapprot = ufi->entry->protection;
+		if (pmap_enter(ufi->orig_map->pmap, curr_va,
+		    pbase + curr_offset, mapprot,
+		    PMAP_CANFAIL | mapprot) != 0) {
+			pmap_update(ufi->orig_map->pmap);
+			uvmfault_unlockall(ufi, ufi->entry->aref.ar_amap,
+			    uobj);
+			return ENOMEM;
+		}
+	}
+
+	pmap_update(ufi->orig_map->pmap);
+	uvmfault_unlockall(ufi, ufi->entry->aref.ar_amap, uobj);
+	return 0;
+}
+
+static int
 virtio_gpu_gem_uvm_fault(struct uvm_faultinfo *ufi, vaddr_t vaddr,
     struct vm_page **pps, int npages, int centeridx, vm_prot_t access_type,
     int flags)
@@ -56,6 +114,10 @@ virtio_gpu_gem_uvm_fault(struct uvm_faultinfo *ufi, vaddr_t vaddr,
 	off_t curr_offset;
 	vaddr_t curr_va;
 	int lcv, retval;
+
+	if (virtio_gpu_is_vram(gem_to_virtio_gpu_obj(gem_obj)))
+		return virtio_gpu_vram_uvm_fault(ufi, vaddr, pps, npages,
+		    centeridx, access_type, flags);
 
 	if (UVM_ET_ISCOPYONWRITE(entry))
 		return EIO;
@@ -183,11 +245,26 @@ int virtio_gpu_mode_dumb_mmap(struct drm_file *file_priv,
 			      uint32_t handle, uint64_t *offset_p)
 {
 	struct drm_gem_object *gobj;
+	struct virtio_gpu_object *qobj;
 
 	BUG_ON(!offset_p);
 	gobj = drm_gem_object_lookup(file_priv, handle);
 	if (gobj == NULL)
 		return -ENOENT;
+	qobj = gem_to_virtio_gpu_obj(gobj);
+	if (virtio_gpu_is_vram(qobj)) {
+		struct virtio_gpu_device *vgdev = dev->dev_private;
+		struct virtio_gpu_object_vram *vram =
+		    to_virtio_gpu_vram(qobj);
+
+		/* let the RESOURCE_MAP_BLOB answer land */
+		wait_event(vgdev->resp_wq,
+			   vram->map_state != VIRTIO_GPU_VRAM_STATE_INITIALIZING);
+		if (vram->map_state != VIRTIO_GPU_VRAM_STATE_OK) {
+			drm_gem_object_put_unlocked(gobj);
+			return -EINVAL;
+		}
+	}
 	*offset_p = drm_vma_node_offset_addr(&gobj->vma_node);
 	drm_gem_object_put_unlocked(gobj);
 	return 0;

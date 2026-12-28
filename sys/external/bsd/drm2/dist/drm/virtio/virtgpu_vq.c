@@ -1097,9 +1097,127 @@ void virtio_gpu_cmd_submit(struct virtio_gpu_device *vgdev,
 	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, &cmd_p->hdr, fence);
 }
 
-int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
+void
+virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
+				    struct virtio_gpu_object *bo,
+				    struct virtio_gpu_object_params *params,
+				    struct virtio_gpu_mem_entry *ents,
+				    unsigned int nents)
+{
+	struct virtio_gpu_resource_create_blob *cmd_p;
+	struct virtio_gpu_vbuffer *vbuf;
+
+	cmd_p = virtio_gpu_alloc_cmd(vgdev, &vbuf, sizeof(*cmd_p));
+	memset(cmd_p, 0, sizeof(*cmd_p));
+
+	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB);
+	cmd_p->hdr.ctx_id = cpu_to_le32(params->ctx_id);
+	cmd_p->resource_id = cpu_to_le32(bo->hw_res_handle);
+	cmd_p->blob_mem = cpu_to_le32(params->blob_mem);
+	cmd_p->blob_flags = cpu_to_le32(params->blob_flags);
+	cmd_p->blob_id = cpu_to_le64(params->blob_id);
+	cmd_p->size = cpu_to_le64(params->size);
+	cmd_p->nr_entries = cpu_to_le32(nents);
+
+	if (nents) {
+		vbuf->data_buf = ents;
+		vbuf->data_size = sizeof(*ents) * nents;
+	}
+
+	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	bo->created = true;
+}
+
+static void
+virtio_gpu_cmd_resource_map_cb(struct virtio_gpu_device *vgdev,
+			       struct virtio_gpu_vbuffer *vbuf)
+{
+	struct virtio_gpu_object *bo =
+		gem_to_virtio_gpu_obj(vbuf->objs->objs[0]);
+	struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
+	struct virtio_gpu_resp_map_info *resp =
+		(struct virtio_gpu_resp_map_info *)vbuf->resp_buf;
+	uint32_t resp_type = le32_to_cpu(resp->hdr.type);
+
+	spin_lock(&vgdev->host_visible_lock);
+
+	if (resp_type == cpu_to_le32(VIRTIO_GPU_RESP_OK_MAP_INFO)) {
+		vram->map_info = le32_to_cpu(resp->map_info);
+		vram->map_state = VIRTIO_GPU_VRAM_STATE_OK;
+	} else {
+		vram->map_state = VIRTIO_GPU_VRAM_STATE_ERR;
+	}
+
+	spin_unlock(&vgdev->host_visible_lock);
+	wake_up(&vgdev->resp_wq);
+}
+
+int
+virtio_gpu_cmd_resource_map(struct virtio_gpu_device *vgdev,
+			    struct virtio_gpu_object *bo, uint64_t offset)
+{
+	struct virtio_gpu_resource_map_blob *cmd_p;
+	struct virtio_gpu_vbuffer *vbuf;
+	struct virtio_gpu_object_array *objs;
+	int ret;
+
+	objs = virtio_gpu_array_alloc(1);
+	if (!objs)
+		return -ENOMEM;
+	virtio_gpu_array_add_obj(objs, &bo->base.base);
+
+	cmd_p = virtio_gpu_alloc_cmd_resp
+		(vgdev, virtio_gpu_cmd_resource_map_cb, &vbuf, sizeof(*cmd_p),
+		 sizeof(struct virtio_gpu_resp_map_info), NULL);
+	if (IS_ERR(cmd_p)) {
+		virtio_gpu_array_put_free(objs);
+		return PTR_ERR(cmd_p);
+	}
+	memset(cmd_p, 0, sizeof(*cmd_p));
+
+	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB);
+	cmd_p->resource_id = cpu_to_le32(bo->hw_res_handle);
+	cmd_p->offset = cpu_to_le64(offset);
+	vbuf->objs = objs;
+	ret = virtio_gpu_array_lock_resv(objs);
+	if (ret != 0) {
+		/* vbuf leaks a kmem_cache slot; same trade as upstream */
+		return ret;
+	}
+
+	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	return 0;
+}
+
+void
+virtio_gpu_cmd_resource_unmap(struct virtio_gpu_device *vgdev,
+			      struct virtio_gpu_object *bo)
+{
+	struct virtio_gpu_resource_unmap_blob *cmd_p;
+	struct virtio_gpu_vbuffer *vbuf;
+
+	cmd_p = virtio_gpu_alloc_cmd(vgdev, &vbuf, sizeof(*cmd_p));
+	memset(cmd_p, 0, sizeof(*cmd_p));
+
+	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB);
+	cmd_p->resource_id = cpu_to_le32(bo->hw_res_handle);
+
+	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+}
+
+/*
+ * Pin the shmem backing, build the page-granular guest-physical entry
+ * list the host asked for (virtio-gpu never gets an IOMMU here), and
+ * hand back both.  The caller either embeds the list in a
+ * CREATE_BLOB command or sends RESOURCE_ATTACH_BACKING with it; the
+ * ring consumes (frees) the list.  obj->pages stays set until
+ * virtio_gpu_object_detach() so the pages outlive the host mapping.
+ */
+int
+virtio_gpu_object_build_ents(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_object *obj,
-			     struct virtio_gpu_fence *fence)
+			     struct virtio_gpu_mem_entry **ents_p,
+			     unsigned int *nents_p)
 {
 	bool use_dma_api = !virtio_has_iommu_quirk(vgdev->vdev);
 	struct virtio_gpu_mem_entry *ents;
@@ -1108,8 +1226,6 @@ int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 #endif
 	int si, nents, ret;
 
-	if (WARN_ON_ONCE(!obj->created))
-		return -EINVAL;
 	if (WARN_ON_ONCE(obj->pages))
 		return -EINVAL;
 
@@ -1137,6 +1253,14 @@ int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 			     GFP_KERNEL);
 	if (!ents) {
 		DRM_ERROR("failed to allocate ent list\n");
+		if (use_dma_api && obj->mapped)
+			dma_unmap_sg(virtio_dev_dmat(vgdev->vdev),
+				     obj->pages->sgl, obj->mapped,
+				     DMA_TO_DEVICE);
+		obj->mapped = 0;
+		sg_free_table(obj->pages);
+		obj->pages = NULL;
+		drm_gem_shmem_unpin(&obj->base.base);
 		return -ENOMEM;
 	}
 
@@ -1170,6 +1294,26 @@ int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 		ents[si].padding = 0;
 	}
 #endif
+
+	*ents_p = ents;
+	*nents_p = nents;
+	return 0;
+}
+
+int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
+			     struct virtio_gpu_object *obj,
+			     struct virtio_gpu_fence *fence)
+{
+	struct virtio_gpu_mem_entry *ents;
+	unsigned int nents;
+	int ret;
+
+	if (WARN_ON_ONCE(!obj->created))
+		return -EINVAL;
+
+	ret = virtio_gpu_object_build_ents(vgdev, obj, &ents, &nents);
+	if (ret != 0)
+		return ret;
 
 	virtio_gpu_cmd_resource_attach_backing(vgdev, obj->hw_res_handle,
 					       ents, nents,

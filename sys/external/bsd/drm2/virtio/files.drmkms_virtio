@@ -39,4 +39,5 @@ file	external/bsd/drm2/dist/drm/virtio/virtgpu_kms.c		virtiodrm
 file	external/bsd/drm2/dist/drm/virtio/virtgpu_object.c	virtiodrm
 file	external/bsd/drm2/dist/drm/virtio/virtgpu_plane.c	virtiodrm
 file	external/bsd/drm2/dist/drm/virtio/virtgpu_prime.c	virtiodrm
+file	external/bsd/drm2/dist/drm/virtio/virtgpu_vram.c	virtiodrm
 file	external/bsd/drm2/dist/drm/virtio/virtgpu_vq.c		virtiodrm

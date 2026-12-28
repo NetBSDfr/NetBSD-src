@@ -95,7 +95,9 @@ static void	virtio_mmio_set_status(struct virtio_softc *, int);
 static void	virtio_mmio_negotiate_features(struct virtio_softc *, uint64_t);
 static int	virtio_mmio_alloc_interrupts(struct virtio_softc *);
 static void	virtio_mmio_free_interrupts(struct virtio_softc *);
-static int	virtio_mmio_setup_interrupts(struct virtio_softc *, int);
+static int virtio_mmio_setup_interrupts(struct virtio_softc *, int);
+static bool virtio_mmio_v2_get_shm_region(struct virtio_softc *,
+		    struct virtio_shm_region *, uint8_t);
 
 uint32_t
 virtio_mmio_reg_read(struct virtio_mmio_softc *sc, bus_addr_t reg)
@@ -127,6 +129,38 @@ virtio_mmio_v2_set_addr(struct virtio_mmio_softc *sc, bus_addr_t reg,
 	virtio_mmio_reg_write(sc, reg + 4, BUS_ADDR_HI32(addr));
 }
 
+/*
+ * Shared memory region discovery, virtio 1.2.  A device that has no
+ * such region reports a length of all-ones; devices predating the
+ * registers read them as zero.  Both answer "no region".
+ */
+static bool
+virtio_mmio_v2_get_shm_region(struct virtio_softc *vsc,
+    struct virtio_shm_region *region, uint8_t id)
+{
+	struct virtio_mmio_softc *sc = (struct virtio_mmio_softc *)vsc;
+	uint64_t len, addr;
+
+	virtio_mmio_reg_write(sc, VIRTIO_MMIO_V2_SHM_SEL, id);
+
+	len = (uint64_t)virtio_mmio_reg_read(sc,
+	    VIRTIO_MMIO_V2_SHM_LEN_LOW);
+	len |= (uint64_t)virtio_mmio_reg_read(sc,
+	    VIRTIO_MMIO_V2_SHM_LEN_HIGH) << 32;
+
+	if (len == UINT64_MAX || len == 0)
+		return false;
+
+	addr = (uint64_t)virtio_mmio_reg_read(sc,
+	    VIRTIO_MMIO_V2_SHM_BASE_LOW);
+	addr |= (uint64_t)virtio_mmio_reg_read(sc,
+	    VIRTIO_MMIO_V2_SHM_BASE_HIGH) << 32;
+
+	region->addr = addr;
+	region->len = len;
+	return true;
+}
+
 static const struct virtio_ops virtio_mmio_v1_ops = {
 	.kick = virtio_mmio_kick,
 	.read_queue_size = virtio_mmio_read_queue_size,
@@ -147,6 +181,7 @@ static const struct virtio_ops virtio_mmio_v2_ops = {
 	.alloc_interrupts = virtio_mmio_alloc_interrupts,
 	.free_interrupts = virtio_mmio_free_interrupts,
 	.setup_interrupts = virtio_mmio_setup_interrupts,
+	.get_shm_region = virtio_mmio_v2_get_shm_region,
 };
 
 static uint16_t

@@ -130,6 +130,15 @@ struct virtio_attach_args {
 
 typedef int (*virtio_callback)(struct virtio_softc*);
 
+/*
+ * Shared memory region as advertised by the transport (virtio 1.2
+ * shared memory regions); see virtio_get_shm_region().
+ */
+struct virtio_shm_region {
+	bus_addr_t	addr;
+	bus_size_t	len;
+};
+
 #ifdef VIRTIO_PRIVATE
 struct virtio_ops {
 	void		(*kick)(struct virtio_softc *, uint16_t);
@@ -140,6 +149,8 @@ struct virtio_ops {
 	int		(*alloc_interrupts)(struct virtio_softc *);
 	void		(*free_interrupts)(struct virtio_softc *);
 	int		(*setup_interrupts)(struct virtio_softc *, int);
+	bool		(*get_shm_region)(struct virtio_softc *,
+		    struct virtio_shm_region *, uint8_t);
 };
 
 struct virtio_softc {
@@ -203,6 +214,9 @@ void virtio_write_device_config_4(struct virtio_softc *, int, uint32_t);
 void virtio_write_device_config_8(struct virtio_softc *, int, uint64_t);
 void virtio_write_device_config_le_2(struct virtio_softc *, int, uint16_t);
 void virtio_write_device_config_le_4(struct virtio_softc *, int, uint32_t);
+
+bool virtio_get_shm_region(struct virtio_softc *,
+		    struct virtio_shm_region *, uint8_t);
 
 void virtio_init_vq(struct virtio_softc *, struct virtqueue *, int,
 		    int (*)(void *), void *);

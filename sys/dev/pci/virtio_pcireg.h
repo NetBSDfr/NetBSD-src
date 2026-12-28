@@ -96,6 +96,7 @@
 #define VIRTIO_PCI_CAP_ISR_CFG		3 /* ISR Status */
 #define VIRTIO_PCI_CAP_DEVICE_CFG	4 /* Device specific configuration */
 #define VIRTIO_PCI_CAP_PCI_CFG		5 /* PCI configuration access */
+#define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG	9 /* Shared memory region */
 
 struct virtio_pci_cap {
 	uint8_t cap_vndr;	/* Generic PCI field: PCI_CAP_ID_VNDR */
@@ -112,6 +113,25 @@ struct virtio_pci_cap {
 struct virtio_pci_notify_cap {
 	struct virtio_pci_cap cap;
 	uint32_t notify_off_multiplier;	/* Multiplier for queue_notify_off. */
+} __packed;
+
+/*
+ * Shared memory region capability (virtio 1.2).  The id byte occupies
+ * struct virtio_pci_cap's first padding byte, and the offset and
+ * length fields are extended to 64 bits after the base structure.
+ */
+struct virtio_pci_shm_cap {
+	uint8_t cap_vndr;	/* Generic PCI field: PCI_CAP_ID_VNDR */
+	uint8_t cap_next;	/* Generic PCI field: next ptr */
+	uint8_t cap_len;	/* Generic PCI field: capability length */
+	uint8_t cfg_type;	/* Identifies the structure */
+	uint8_t bar;		/* Where to find it */
+	uint8_t id;		/* Shared memory region id */
+	uint8_t padding[2];
+	uint32_t offset;	/* Low 32 bits of offset within bar */
+	uint32_t length;	/* Low 32 bits of length, in bytes */
+	uint32_t offset_hi;	/* High 32 bits of offset */
+	uint32_t length_hi;	/* High 32 bits of length */
 } __packed;
 
 /*

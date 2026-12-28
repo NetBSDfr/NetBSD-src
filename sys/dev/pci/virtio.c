@@ -162,6 +162,21 @@ virtio_negotiate_features(struct virtio_softc *sc, uint64_t guest_features)
 		sc->sc_indirect = false;
 }
 
+/*
+ * Fetch a shared memory region (virtio 1.2) from the transport.
+ * Transports that have no concept of shared regions return false.
+ */
+bool
+virtio_get_shm_region(struct virtio_softc *sc, struct virtio_shm_region *region,
+    uint8_t id)
+{
+
+	if (sc->sc_ops->get_shm_region == NULL)
+		return false;
+
+	return sc->sc_ops->get_shm_region(sc, region, id);
+}
+
 
 /*
  * Device configuration registers readers/writers

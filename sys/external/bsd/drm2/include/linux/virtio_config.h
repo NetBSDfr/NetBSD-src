@@ -23,6 +23,12 @@ void	virtio_read_config_compat(const struct virtio_device *, size_t off,
 void	virtio_write_config_compat(const struct virtio_device *, size_t off,
 	    const void *src, size_t len);
 
+bool	virtio_get_shm_region_compat(const struct virtio_device *,
+	    struct virtio_shm_region *, uint8_t);
+
+#define	virtio_get_shm_region(vdev, region, id)			      \
+	virtio_get_shm_region_compat((vdev), (region), (id))
+
 #define	virtio_cread(vdev, structtype, member, ptr)			      \
 	virtio_read_config_compat((vdev),				      \
 	    offsetof(structtype, member), (ptr),			      \

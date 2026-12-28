@@ -1,0 +1,120 @@
+# Vulkan on smolBSD — venus (virtio-gpu) compute path for llama.cpp
+
+Status: **Phase 0 done (2026-12-28); Phase 2 kernel work in progress.**
+Goal: llama.cpp's Vulkan backend running headless in a smolBSD microvm,
+accelerated via virtio-gpu-gl to the host through **venus** (Mesa virtio
+Vulkan ICD + host virglrenderer). Guest Vulkan stack from pkgsrc
+**binaries only — zero pkgsrc builds** (hard constraint; llama.cpp itself
+is built from source, glslang not needed — committed SPIR-V headers).
+
+Acceptance bar: llama.cpp-vk works; no dxvk, no X11 WSI. See
+`evolution-drm-native-context.md` for the deferred native-context path.
+
+## Host state (Phase 0b, verified 2026-12-28)
+
+- Host is a Debian trixie **KVM guest**, no PCI GPU, no `/dev/dri` —
+  the plan's "radeon ICD" assumption does not hold here. Host Vulkan =
+  **llvmpipe** (Mesa 25.0.7, `vulkaninfo --summary` OK). venus still
+  exercises the full protocol path (guest venus → host virglrenderer →
+  llvmpipe); perf baselines are llvmpipe-native, not radeon.
+- qemu **11.0.2** (shared with the VM-machine session — MUST NOT be
+  upgraded under it): `qemu-system-modules-opengl` installed from
+  snapshot.debian.org as the exact version-matched deb
+  `1:11.0.2+ds-2~bpo13+1` (SHA256 verified vs archive Packages index),
+  plus trixie `libvirglrenderer1` 1.1.0-2 and `vulkan-tools`.
+  `-device virtio-gpu-gl-device,help` lists `venus=` and `blob=`. ✓ H1
+  Do NOT `apt --fix-broken`/`-t trixie-backports` qemu here: resolver
+  force-upgrades the whole stack to 11.1.4 and drops qemu-user-static.
+- virglrenderer 1.1.0 ↔ guest Mesa venus protocol window: verify at M3
+  (enumeration fails loudly on skew).
+
+## Binary availability matrix (Phase 0c, 2026-12-28)
+
+Official pkgsrc binary sets, `pub/pkgsrc/packages/NetBSD/{x86_64,aarch64}/`
+(11.0 / 11.0_2026Q3 / 11.1 listings are byte-identical, ~27k pkgs):
+
+| Component | Binary (x86_64 + aarch64) | Notes |
+|---|---|---|
+| vulkan-loader | ✓ 1.4.357.0nb2 | |
+| vulkan-tools (vulkaninfo) | ✓ 1.4.357.0nb1 | |
+| glslang | ✓ 1.4.357.0nb1 | not needed (committed SPIR-V) |
+| spirv-tools / spirv-headers | ✓ 1.4.357.0 | not needed |
+| vulkan-headers | ✓ 1.4.357.0 | |
+| **Vulkan ICD (lavapipe or venus)** | **✗ absent** | only `MesaLib-21.3.9nb5` (pre-vulkan, xsrc-era); no mesa-2x, no `libvulkan_radeon/lvp/virtio` |
+| libdrm (pkgsrc) | ✗ | base/xsrc supplies it |
+
+pkgsrc-EdgeBSD: **no binary repository exists** (ftp.edgebsd.org serves
+releases only; `/pub/pkgsrc/` 404). Pierre's Vulkan userland is
+confirmed unpushed (2026-12-28).
+
+**Go/no-go:** loader/tools = pure installs. M1 (lavapipe baseline) and
+M3 (venus ICD) are **blocked on an ICD source**: Pierre's binaries
+(Phase 0a) or an explicit user exception. Kernel Phase 2 is
+binary-independent and proceeds regardless.
+
+## Kernel: what smolBSD's drm2 lacks for venus (Phase 2)
+
+Guest kernel = drm2/virtio ≈ Linux 5.14 vintage. Missing uABI:
+`VIRTIO_GPU_F_CONTEXT_INIT`, blob resources
+(`DRM_VIRTGPU_RESOURCE_CREATE_BLOB`), timeline fences
+(`DRM_VIRTGPU_CREATE_TIMELINE`, submit in/out-fence arrays via
+`linux_sync_file`). Crib: `edgebsd-11` branch (Linux 5.15 sync, has
+blobs; no context_init/timeline). Details: see Phase-2 notes below.
+
+### 2.1 blob resources — ported 2026-12-28 (`venus-netbsd`)
+
+Kernel-side blob support lands as three coordinated pieces:
+
+- **Transport shm-region API (MI, new)**: `struct virtio_shm_region` +
+  `get_shm_region` op in `struct virtio_ops` (`sys/dev/pci/virtiovar.h`)
+  with core dispatch `virtio_get_shm_region()` (`sys/dev/pci/virtio.c`).
+  virtio-mmio v2 reads the virtio-1.2 `SHM_SEL/LEN/BASE` registers
+  (`len==~0` = absent; `len==0` also rejected — pre-1.2 devices read the
+  absent registers as zero); virtio-pci 1.0 walks
+  `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (type 9, 24-byte
+  `struct virtio_pci_shm_cap` in `virtio_pcireg.h`, 64-bit offset/length)
+  and resolves BAR base from config space. Legacy v1/0.9 transports:
+  NULL op → false. Exposed to drm2 through the LinuxKPI compat layer as
+  `virtio_get_shm_region()` (`virtio_compat.c`; macro-renamed
+  `*_compat` to dodge a symbol clash with the NetBSD core — `#undef`
+  needed inside the shim).
+- **virtgpu blob driver**: ported semantics from **Linux v6.1**
+  (NOT edgebsd-11, whose blob support is incomplete/unlinking):
+  `RESOURCE_CREATE_BLOB`/`MAP_BLOB`/`UNMAP_BLOB` cmds (`virtgpu_vq.c`),
+  `virtgpu_vram.c` (new file: private GEM + drm_mm over the host-visible
+  region), guest/HOST3D_GUEST default blobs ride the shmem object with
+  the guest's own pages, `DRM_VIRTGPU_RESOURCE_CREATE_BLOB` (0x0a) +
+  `blob_mem` in `GET_INFO` + `blob_mem`/`blob_alignment` params
+  (`virtgpu_ioctl.c`), feature negotiation `VIRTIO_GPU_F_RESOURCE_BLOB`
+  (`virtgpu_drv.c` feature table), feature banner + `drm_mm` lifecycle
+  (`virtgpu_kms.c`).
+- **NetBSD mmap model**: no `io_remap_pfn_range`; the driver-level
+  `gem_uvm_ops` (`virtio_gpu_gem_uvm_fault`) dispatches on `is_vram`:
+  host-visible faults `pmap_enter` the region's guest-physical pages
+  (no `struct vm_page` backing); guest-type blobs fault the GEM shmem
+  pages. `mode_dumb_mmap` waits on `resp_wq` for `map_state`.
+
+**Host-visible region reality check (settled)**: qemu implements the
+SHM region **only on PCI** (`virtio-gpu-pci.c`, hostmem → BAR4 + shm
+cap); virtio-mmio has **never** implemented `SHM_SEL` — upstream qemu
+answers `len=-1` ("region absent", 2020 crash fix still present in
+11.1.2). Consequences:
+
+- smolBSD **microvm** (virtio-mmio): `has_host_visible` stays `-` in
+  the banner; HOST3D host-only blobs return ENODEV; venus must run on
+  **HOST3D_GUEST default blobs** (guest shadow pages — the same path
+  Linux uses on qemu-mmio). A microvm host-visible window would need a
+  smolBSD qemu host fork (host-side extension; guest side is already
+  spec-correct via the SHM_SEL path above).
+- **PCI testing** (q35 + `virtio-gpu-gl-pci,hostmem=…`) gets
+  `host_visible=+` with the code above.
+
+Verification: `build.sh -m amd64 kernel=SMOLX` (viogpu/virtiodrm are
+SMOLX-only) + amd64 `SMOL` + i386 `SMOL` green; banner strings present
+in the kernel binary. evbarm not rebuilt (no aarch64 toolchain here;
+transport change is MI and endian-safe through `virtio_mmio_reg_read`).
+
+Remaining (2.2 / 2.3): `VIRTIO_GPU_F_CONTEXT_INIT` (capset + ioctl) and
+timeline fences (`CREATE_TIMELINE`, in/out-fence arrays through
+`sync_file_create`) — each its own feature commit.
+

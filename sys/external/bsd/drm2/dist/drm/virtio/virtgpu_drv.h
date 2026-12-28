@@ -47,6 +47,7 @@ void virtio_gpu_remove(struct virtio_device *vdev);
 void virtio_gpu_config_changed(struct virtio_device *vdev);
 #include <drm/drm_ioctl.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_mm.h>
 #include <drm/virtgpu_drm.h>
 
 #define DRIVER_NAME "virtio_gpu"
@@ -72,6 +73,12 @@ struct virtio_gpu_object_params {
 	uint32_t last_level;
 	uint32_t nr_samples;
 	uint32_t flags;
+	/* blob resources */
+	bool blob;
+	uint32_t blob_mem;
+	uint32_t blob_flags;
+	uint64_t blob_id;
+	uint32_t ctx_id;
 };
 
 struct virtio_gpu_object {
@@ -82,9 +89,23 @@ struct virtio_gpu_object {
 	uint32_t mapped;
 	bool dumb;
 	bool created;
+	bool host3d_blob, guest_blob;
+	uint32_t blob_mem, blob_flags;
 };
 #define gem_to_virtio_gpu_obj(gobj) \
 	container_of((gobj), struct virtio_gpu_object, base.base)
+
+struct virtio_gpu_object_vram {
+	struct virtio_gpu_object base;
+	struct drm_mm_node vram_node;
+	uint32_t map_info;
+	uint32_t map_state;
+};
+#define VIRTIO_GPU_VRAM_STATE_INITIALIZING	0
+#define VIRTIO_GPU_VRAM_STATE_OK		1
+#define VIRTIO_GPU_VRAM_STATE_ERR		2
+#define to_virtio_gpu_vram(bo) \
+	container_of((bo), struct virtio_gpu_object_vram, base)
 
 struct virtio_gpu_object_array {
 	struct ww_acquire_ctx ticket;
@@ -202,6 +223,11 @@ struct virtio_gpu_device {
 
 	bool has_virgl_3d;
 	bool has_edid;
+	bool has_resource_blob;
+	bool has_host_visible;
+	struct virtio_shm_region host_visible_region;
+	struct drm_mm host_visible_mm;
+	spinlock_t host_visible_lock;
 
 	struct work_struct config_changed_work;
 
@@ -219,8 +245,13 @@ struct virtio_gpu_fpriv {
 };
 
 /* virtio_ioctl.c */
-#define DRM_VIRTIO_NUM_IOCTLS 10
+#define DRM_VIRTIO_NUM_IOCTLS 11
 extern struct drm_ioctl_desc virtio_gpu_ioctls[DRM_VIRTIO_NUM_IOCTLS];
+
+/* virtio_object.c */
+int virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev,
+			       uint32_t *resid);
+void virtio_gpu_resource_id_put(struct virtio_gpu_device *vgdev, uint32_t id);
 
 /* virtio_kms.c */
 int virtio_gpu_init(struct drm_device *dev);
@@ -289,6 +320,10 @@ void virtio_gpu_cmd_set_scanout(struct virtio_gpu_device *vgdev,
 int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_object *obj,
 			     struct virtio_gpu_fence *fence);
+int virtio_gpu_object_build_ents(struct virtio_gpu_device *vgdev,
+			      struct virtio_gpu_object *obj,
+			      struct virtio_gpu_mem_entry **ents,
+			      unsigned int *nents);
 void virtio_gpu_object_detach(struct virtio_gpu_device *vgdev,
 			      struct virtio_gpu_object *obj);
 int virtio_gpu_attach_status_page(struct virtio_gpu_device *vgdev);
@@ -334,6 +369,18 @@ virtio_gpu_cmd_resource_create_3d(struct virtio_gpu_device *vgdev,
 				  struct virtio_gpu_object_params *params,
 				  struct virtio_gpu_object_array *objs,
 				  struct virtio_gpu_fence *fence);
+void
+virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
+				    struct virtio_gpu_object *bo,
+				    struct virtio_gpu_object_params *params,
+				    struct virtio_gpu_mem_entry *ents,
+				    unsigned int nents);
+int
+virtio_gpu_cmd_resource_map(struct virtio_gpu_device *vgdev,
+			    struct virtio_gpu_object *bo, uint64_t offset);
+void
+virtio_gpu_cmd_resource_unmap(struct virtio_gpu_device *vgdev,
+			      struct virtio_gpu_object *bo);
 void virtio_gpu_ctrl_ack(struct virtqueue *vq);
 void virtio_gpu_cursor_ack(struct virtqueue *vq);
 void virtio_gpu_fence_ack(struct virtqueue *vq);
@@ -366,6 +413,10 @@ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vdev,
 /* virtio_gpu_object */
 struct drm_gem_object *virtio_gpu_create_object(struct drm_device *dev,
 						size_t size);
+bool virtio_gpu_is_vram(struct virtio_gpu_object *bo);
+int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
+			   struct virtio_gpu_object_params *params,
+			   struct virtio_gpu_object **bo_ptr);
 int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_object_params *params,
 			     struct virtio_gpu_object **bo_ptr,

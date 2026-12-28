@@ -80,6 +80,12 @@ struct virtio_device {
 	void			(*cfg_cb)(void *);
 };
 
+/* Linux-shaped shared memory region descriptor (linux/virtio_config.h). */
+struct virtio_shm_region {
+	uint64_t		addr;
+	uint64_t		len;
+};
+
 struct device_driver {
 	const char	*name;
 	void		*owner;

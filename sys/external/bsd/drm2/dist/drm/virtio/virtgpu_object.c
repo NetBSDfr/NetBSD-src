@@ -35,8 +35,8 @@ __KERNEL_RCSID(0, "$NetBSD: virtgpu_object.c,v 1.3 2021/12/18 23:45:45 riastradh
 static int virtio_gpu_virglrenderer_workaround = 1;
 module_param_named(virglhack, virtio_gpu_virglrenderer_workaround, int, 0400);
 
-static int virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev,
-				       uint32_t *resid)
+int
+virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev, uint32_t *resid)
 {
 	if (virtio_gpu_virglrenderer_workaround) {
 		/*
@@ -59,7 +59,8 @@ static int virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev,
 	return 0;
 }
 
-static void virtio_gpu_resource_id_put(struct virtio_gpu_device *vgdev, uint32_t id)
+void
+virtio_gpu_resource_id_put(struct virtio_gpu_device *vgdev, uint32_t id)
 {
 	if (!virtio_gpu_virglrenderer_workaround) {
 		ida_free(&vgdev->resource_ida, id - 1);
@@ -70,6 +71,25 @@ static void virtio_gpu_free_object(struct drm_gem_object *obj)
 {
 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
+
+	if (bo->guest_blob) {
+		/*
+		 * Guest blob resources carry their backing list inside the
+		 * RESOURCE_CREATE_BLOB command; DETACH_BACKING is not part
+		 * of their lifecycle, so drop the pages directly.
+		 */
+		if (bo->created)
+			virtio_gpu_cmd_unref_resource(vgdev,
+						      bo->hw_res_handle);
+		virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
+		if (bo->pages) {
+				sg_free_table(bo->pages);
+				bo->pages = NULL;
+				drm_gem_shmem_unpin(&bo->base.base);
+			}
+			drm_gem_shmem_free_object(obj);
+			return;
+		}
 
 	if (bo->pages)
 		virtio_gpu_object_detach(vgdev, bo);
@@ -132,6 +152,30 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 		goto err_free_gem;
 
 	bo->dumb = params->dumb;
+
+	if (params->blob) {
+		struct virtio_gpu_mem_entry *ents;
+		unsigned int nents;
+
+		/* host3d blobs take the vram path, not this one */
+		if (params->blob_mem != VIRTGPU_BLOB_MEM_GUEST &&
+		    params->blob_mem != VIRTGPU_BLOB_MEM_HOST3D_GUEST) {
+			ret = -EINVAL;
+			goto err_put_id;
+		}
+		bo->guest_blob = true;
+		bo->blob_mem = params->blob_mem;
+		bo->blob_flags = params->blob_flags;
+
+		ret = virtio_gpu_object_build_ents(vgdev, bo, &ents, &nents);
+		if (ret != 0)
+			goto err_put_id;
+
+		virtio_gpu_cmd_resource_create_blob(vgdev, bo, params,
+						    ents, nents);
+		*bo_ptr = bo;
+		return 0;
+	}
 
 	if (fence) {
 		ret = -ENOMEM;

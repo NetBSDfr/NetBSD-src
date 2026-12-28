@@ -132,6 +132,8 @@ static void	virtio_pci_negotiate_features_10(struct virtio_softc *,
 		    uint64_t);
 static int	virtio_pci_find_cap(struct virtio_pci_softc *, int, void *,
 		    int);
+static bool	virtio_pci_get_shm_region_10(struct virtio_softc *,
+		    struct virtio_shm_region *, uint8_t);
 
 static int	virtio_pci_alloc_interrupts(struct virtio_softc *);
 static void	virtio_pci_free_interrupts(struct virtio_softc *);
@@ -200,6 +202,7 @@ static const struct virtio_ops virtio_pci_ops_10 = {
 	.alloc_interrupts = virtio_pci_alloc_interrupts,
 	.free_interrupts = virtio_pci_free_interrupts,
 	.setup_interrupts = virtio_pci_setup_interrupts_10,
+	.get_shm_region = virtio_pci_get_shm_region_10,
 };
 
 static int
@@ -612,6 +615,68 @@ virtio_pci_find_cap(struct virtio_pci_softc *psc, int cfg_type, void *buf,
 	v->vcap.offset = le32toh(v->vcap.offset);
 	v->vcap.length = le32toh(v->vcap.length);
 	return 0;
+}
+
+/*
+ * Look up a shared memory region (virtio 1.2) advertised with a
+ * VIRTIO_PCI_CAP_SHARED_MEMORY_CFG capability and translate it into a
+ * bus address range.  The region lives inside one of the device's
+ * memory BARs; the host maps device memory there (e.g. the virtio-gpu
+ * host window).  Mirrors the capability walk of virtio_pci_find_cap().
+ */
+static bool
+virtio_pci_get_shm_region_10(struct virtio_softc *sc,
+    struct virtio_shm_region *region, uint8_t id)
+{
+	struct virtio_pci_softc * const psc = container_of(sc,
+	    struct virtio_pci_softc, sc_sc);
+	pci_chipset_tag_t pc = psc->sc_pa.pa_pc;
+	pcitag_t tag = psc->sc_pa.pa_tag;
+	union {
+		pcireg_t reg[6];
+		struct virtio_pci_shm_cap shm;
+	} u;
+	unsigned int offset;
+	pcireg_t bar;
+	uint64_t coff, clen, base;
+	int i, reg;
+
+	if (!pci_get_capability(pc, tag, PCI_CAP_VENDSPEC, &offset, NULL))
+		return false;
+
+	for (;;) {
+		for (i = 0; i < 6; i++)
+			u.reg[i] = le32toh(pci_conf_read(pc, tag,
+			    offset + i * sizeof(pcireg_t)));
+		if (u.shm.cfg_type == VIRTIO_PCI_CAP_SHARED_MEMORY_CFG &&
+		    u.shm.cap_len == sizeof(u.shm) && u.shm.id == id)
+			break;
+		if (u.shm.cap_next == 0)
+			return false;
+		offset = u.shm.cap_next;
+	}
+
+	coff = (uint64_t)u.shm.offset | ((uint64_t)u.shm.offset_hi << 32);
+	clen = (uint64_t)u.shm.length | ((uint64_t)u.shm.length_hi << 32);
+	if (coff + clen < coff) {
+		aprint_error_dev(sc->sc_dev, "shm cap offset+len overflow\n");
+		return false;
+	}
+
+	reg = PCI_MAPREG_START + 4 * u.shm.bar;
+	if (reg + 8 > PCI_MAPREG_END)
+		return false;
+
+	bar = pci_conf_read(pc, tag, reg);
+	if (bar & PCI_MAPREG_TYPE_MASK)		/* I/O space BAR */
+		return false;
+	base = __SHIFTOUT(bar, PCI_MAPREG_MEM_ADDR_MASK);
+	if ((bar & PCI_MAPREG_MEM_TYPE_MASK) == PCI_MAPREG_MEM_TYPE_64BIT)
+		base |= (uint64_t)pci_conf_read(pc, tag, reg + 4) << 32;
+
+	region->addr = base + coff;
+	region->len = clen;
+	return true;
 }
 
 /* -------------------------------------

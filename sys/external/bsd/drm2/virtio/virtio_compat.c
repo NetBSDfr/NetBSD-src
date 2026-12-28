@@ -47,8 +47,10 @@ __KERNEL_RCSID(0, "$NetBSD: virtio_compat.c,v 1.1 2026-10-26 smolBSD Exp $");
  * the NetBSD one in this translation unit.
  */
 #define	virtqueue	nbsd_virtqueue
+#define	virtio_shm_region	nbsd_virtio_shm_region
 #include <dev/pci/virtiovar.h>
 #undef	virtqueue
+#undef	virtio_shm_region
 
 #include <dev/pci/virtioreg.h>
 
@@ -692,6 +694,27 @@ virtio_has_feature(const struct virtio_device *vdev, unsigned int bit)
 	struct virtio_softc *sc = vdev->sc;
 
 	return (virtio_features(sc) & (1ULL << bit)) != 0;
+}
+
+/*
+ * The linux/virtio_config.h macro would hijack the NetBSD core call
+ * below into this very function; undo it for this call site only.
+ */
+#undef	virtio_get_shm_region
+
+bool
+virtio_get_shm_region_compat(const struct virtio_device *vdev,
+    struct virtio_shm_region *region, uint8_t id)
+{
+	struct virtio_softc *sc = vdev->sc;
+	struct nbsd_virtio_shm_region nreg;
+
+	if (!virtio_get_shm_region(sc, &nreg, id))
+		return false;
+
+	region->addr = nreg.addr;
+	region->len = nreg.len;
+	return true;
 }
 
 void
