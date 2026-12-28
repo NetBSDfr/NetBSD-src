@@ -1,77 +1,75 @@
-# P9 work handoff — state as of 2026-11-11 (r25, amd64 machine)
+# P9 work handoff — state as of 2026-12-28 (campaign CLOSED, everything shipped)
 
-Companion to `smoldocs/p9_improvement_smolBSD.md` (the narrative;
-§6 is this round's perf work). This file is the operational state:
-what was asked, what is done, what is left, for the machine that
-picks this up.
+Companion to `smoldocs/p9_improvement_smolBSD.md` (the narrative:
+§1–5 kernel + userspace story, §6 perf with the consolidated baselines
+in §6.5, §7 the server-death campaign), `smoldocs/p9-weekly-summary-20261228.md`
+(that week's before/after tables and shipping record) and
+`smoldocs/p9-upstream-notes.md` (upstream candidates). This file is
+the operational state for whoever resumes.
 
-## Repos & commits (pushed, pull these)
+## Status: DONE
 
-- **NetBSD-src** (fork NetBSDfr/NetBSD-src), branch **`supasmol`**,
-  2 new commits:
-  - `c2de4f72bef` SMOL: virtio-mmio edge IRQs, vio9p lost-notify
-    re-kick, msize 128K  (kernel: IST_EDGE in virtio_mmio_cmdline.c,
-    `virtio_kick_vq()` core helper, rekick in vio9p read path,
-    VIO9P_MAX_REQLEN 128K, r=1 on softint dispatch)
-  - `ab24ce9847a` SMOL: mount_9p attr caching TTL (1 s default,
-    `-o ttl=N`, ttl=0 off), 9P2000.L readlink opcode **22/23** (was
-    72/73 = TMKDIR in the Linux enum → QEMU marks device broken),
-    P9P_DEFREQLEN 128K, new stats.c (SIGINFO per-type counters)
-- **smolBSD**, `main`: `service/p9test` & `service/p9build` test
-  services (now tracked) + host-side share payloads
-  (`share/test.sh`, `bench.sh`, bench baselines). The docs live
-  here in NetBSD-src `smoldocs/`, next to the sources they concern.
+The full stack is published and verified end-to-end on 2026-12-28:
 
-## Verified (amd64, p9test VM, KVM microvm)
+- Kernel SMOL #51, SMOLX and i386 SMOL published; site digests
+  matched the locally built objects byte-for-byte (amd64 `smolbsd`
+  sha256 `ed772119…`, i386 `1fc9efb8…`, `smolbsdx` `b8bd541a…`).
+  The aarch64 kernel asset was deliberately left untouched (not
+  boot-testable on this host; no regression to the prior asset).
+- Client `mount_9p` (msize 64K + attr TTL + write continuation) in
+  both published sets — amd64 member md5 `bc3d07b2…`, aarch64
+  `da5893d2…`. A clean rebuild of the publish path reproduced
+  `bc3d07b2` **bit-for-bit**: the set build is deterministic from a
+  clean tree at HEAD, so the published binary and the verified
+  binary are the same object by construction.
+- Final gate on a freshly built production image: installed client
+  probed in-image, production lane auto-mounted at boot, read/write
+  smoke verified on both ends, guest `uname` `(SMOL) #51`. Rig
+  records: `maki/p9-probe/finalgate-fg-20261228-1530.raw.txt`.
+- A standard unmodified image build passes the kernel+sidecar
+  validation (kernfetch) — the release-mismatch window opened by
+  the publish pause is closed and self-healing.
 
-r22–r25 all green: full `test.sh` rc=0, bench rc=0, no cores, zero
-"Failed to decode", readlink served as id 22. r25 tested the
-*shipping shape*: image baked with the new smolset → the boot mount
-itself negotiates msize=131072; total test+bench ~50 s guest time.
+## Repos
 
-Bench before→after (wall s): stat_glob 1.32→0.55, cat_small 2.30→1.55,
-ls_warm 0.70→0.10, unlink500 0.67→0.43; writes unchanged (uncached on
-purpose). Details: doc §6.
+- **NetBSD-src** fork, branch **`supasmol`**: the whole campaign
+  (driver, client, docs, harness rules) is pushed. Only docs-only
+  commits (this file, the weekly summary, upstream notes) may be
+  unpushed at the moment of writing — check `git log origin/supasmol..HEAD`.
+- **smolBSD** (image pipeline): `sets/<arch>/smolset.tar.xz` refreshed
+  from the tree (2026-12-28, predecessors kept as `*.bak-20261228`);
+  test services `p9test`/`p9build` and share payloads as before.
 
-Binaries (gitignored, host-local on the amd64 box — rebuild, don't
-fetch from git): kernel `obj/sys/arch/amd64/compile/SMOL/netbsd`,
-set `obj/smolset.amd64.tar.xz` (mount_9p-only, same shape as the
-shipped set), staged copy in `~/src/smolBSD/sets/amd64/`.
+## If you resume — the remaining work, in order
 
-## What remains (aarch64 machine — the reason for this doc)
+1. **Upstreaming**: `smoldocs/p9-upstream-notes.md` — five candidate
+   items (viocon `enqueue_prep` KASSERT boot-panic under DIAGNOSTIC;
+   `vfs_mount()` VFS_START error-leg leak; puffs self-LOOKUP
+   EDEADLK guard; puffs FS_TTL dirty-residue reclaim hazard;
+   historical Tread-over-msize note) plus one refuted non-finding
+   kept as a methodology caution. Needs per-item review and shaping
+   for gnats / tech-kern; nothing fork-side blocks it.
+2. **Publish-flow design**: the publish script rebuilds the sets and
+   uploads whatever tar `obj/` holds; a list entry that cannot build
+   aborts packaging *silently* and the stale tar ships (observed
+   2026-12-28: the hand-built `wsfb_drv.so` entry made aarch64
+   publish a pre-fix client; the entry is now commented with a
+   hazard note in `diverges/aarch64.list`). Real fix: build wsfb
+   with the documented `XORG_VERSION_CURRENT` hand-step, or make the
+   publish fail loudly instead of uploading stale bytes.
+3. **Perf backlog**: dotl readdir batching (the next lever after the
+   64K msize round); attr-TTL interaction with dotl lookups is
+   unexplored territory.
+4. **Robustness backlog**: vio9p pool slots have no timeout path — a
+   permanently broken server strands INFLIGHT requests forever;
+   `S_IFIFO` not mappable over dotl; write-short EIO-vs-shortcount
+   contract needs a doc sentence; fuzz server fixture mtimes drift
+   and suite rows must re-pin (see harness rules).
+5. **9P2000.L scope**: only `TREADLINK` is negotiated; audit other
+   dotl opcodes before ever using them (the 72/TMKDIR enum-collision
+   class of bug).
 
-1. Pull both repos. NetBSD-src supasmol must contain the two commits
-   above (`git log --oneline -3` should show `ab24ce9847a` on top).
-2. **Rebuild the aarch64 smolset** — the current
-   `obj/smolset.aarch64.tar.xz` (2026-10-26) has the OLD mount_9p:
-   - needs an evbarm toolchain: `./build.sh -m evbarm -T obj/tooldir.evbarm tools`
-     (then `mksmolset.sh aarch64` finds `nbmake-evbarm`; it maps
-     aarch64→evbarm for wrapper names);
-   - the xorg lines in `diverges/aarch64.list` need a complete
-     MesaLib dist in `xsrc-smol/external/mit/` (see commit
-     db00d6fedb9). If absent, ship the mount_9p-only shape first:
-     `grep -v xorg diverges/aarch64.list > /tmp/9plist && cp /tmp/9plist diverges/aarch64.list && ./mksmolset.sh aarch64; cp /tmp-back`
-     (that is what was shipped for amd64; set must contain
-     `usr/sbin/mount_9p` dated fresh);
-   - if destdir install fails with mkstemp ENOENT, the parent dirs
-     are missing (unprivileged install cannot create them):
-     `mkdir -p obj/destdir.evbarm/usr/X11R7/{lib/pkgconfig,lib/modules/dri,include}`;
-     libdrm also needs `lib/libm` and `lib/libpci` built into
-     destdir first (`cd lib/libm && nbmake-evbarm`, same for libpci).
-3. **Kernel**: aarch64 SMOL kernel rebuild + publish per doc §4
-   (assets `smolbsd` + regenerated `smolbsd.sha256`); the amd64
-   kernel asset likewise from the amd64 box or re-built anywhere.
-4. Publish per doc §4; GitHub Actions rebuilds images on push, so the
-   new set ships after Actions completes.
-5. Optional follow-ups (documented, not blocking):
-   - vio9p pool slots have no timeout path: a permanently broken
-     server (device error) strands INFLIGHT slots forever — consider
-     failing requests after N seconds;
-   - MesaLib full rsync so the glapi/gallium diverges lines build;
-   - 9P2000.L: still only TREADLINK negotiated — audit other dotl
-     opcodes before ever using them (the 72/TMKDIR class of bug).
-
-## Machine gotchas (cost hours, respect them)
+## Gotchas (cost hours, respect them)
 
 - **mount_9p has no `.depend`**: objects build in-tree; editing any
   header silently reuses stale `.o`. ALWAYS `rm -f *.o mount_9p`
@@ -89,3 +87,34 @@ shipped set), staged copy in `~/src/smolBSD/sets/amd64/`.
   runs `test.sh` then `bench.sh` (both present in `~/src/p9share`
   on the amd64 box; report → `/mnt/report-rc.txt` before halt).
   To bench: share must contain `bench/` dir + `bench.sh`.
+- **Set provenance**: the publish path REBUILDS the sets (stamp
+  guard forces a cleandir on arch switch); gate what the SITE serves
+  after publishing (member md5 + ELF `e_machine` — `mksmolset.sh`
+  already enforces the latter), never assume your staged tar is what
+  shipped. Rebuilds are byte-reproducible (verified 2026-12-28), so
+  member drift means the tree moved. Embedded `__FILE__` path form
+  (absolute vs relative, build-cwd dependent) was once mistaken for
+  a source difference — normalized disassembly settles it.
+- **Image md5s are boot-unstable** (rw root writes during boot):
+  a post-build hash is only valid with the writer process gone +
+  `sync` + double read; a hash of a booted image must be annotated
+  boot-drift, and old images never pick up new sets (sets apply at
+  image-build time only).
+- **Capability gate ≠ capability**: `O_DIRECT` passes the mount_9p
+  open gate but is silently ignored; guest-written data never
+  re-reads from the server, so cold-read benches need host-seeded
+  files. Measure drains with an independent host clock.
+- Timestamps: always `date -u` (and `%H:%M:%S`, NetBSD `date` has no
+  `%N`); cite digests only from raw command output and record names
+  only from post-hoc `ls` (harness rules: `smoldocs/p9-fuzz/rows.md`).
+
+## Verification model (fast re-verify)
+
+- The rig boots the HOST kernel slot (`kernels/<arch>/smolbsd`,
+  startnb.sh `-k`), which the image-build's kernfetch refreshes from
+  the publish site; the site serves what images bake at build time.
+- Production lane auto-mounts at boot; known pins: `bench2.sh` read
+  md5 `0c56d7ee…`; write probes are compared both-ends (guest
+  `cat` + host file md5).
+- Kernel identity: `uname -a` banner `#NN` + slot md5 (host-side boot
+  log alone does not show `#NN`).
