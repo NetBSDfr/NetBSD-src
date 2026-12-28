@@ -22,8 +22,8 @@ Host keeps FUZZLOG per row as the record artifact (server-side protocol view).
 ## Rows + expectations (new binary 4920a9ef unless stated)
 | row | FAULT | new expected | old 23cf65bd expected-if-bug |
 |---|---|---|---|
-| pf-control | none | all ok, md5 match | (identical; sanity) |
-| pf-maxreq | maxreq_inflate | mount ok; server log: every Tread count<=16384 | server log may show Tread >16K |
+| pf-control | none | all ok, md5 match; fuzzsrv log: `Tversion msize=65536` (64K era, verified pf-64k-control-20261228; pre-64K rows show 16384) | (identical; sanity) |
+| pf-maxreq | maxreq_inflate | mount ok; fuzzsrv log: every Tread count<=65512 and every Twrite count<=65504 - client caps the 256MB offer at its own 64K (verified pf-64k-maxreq-20261228, caps hit exactly) | historical (pre-64K): old stack issued Tread 65536 over a negotiated 16384 |
 | pf-frame-huge | frame_huge | mount=fail (EPROTO/EIO), daemon=gone, no guest OOM | hang (waiting 32MB) or OOM churn |
 | pf-frame-tiny | frame_tiny | mount=fail, daemon=gone | crossed tags: hang or wrong-data md5=differ |
 | pf-read-ovr | read_ovr | rc_cat nonzero (EIO) from P2; daemon=alive; P6 ok | overrun of kernel buf: garbage md5, possible crash |
