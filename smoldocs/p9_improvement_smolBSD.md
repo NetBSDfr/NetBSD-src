@@ -318,7 +318,7 @@ versioned with the suite's results).
   binaries listed in `diverges/<arch>.list` (currently
   `usr.sbin/puffs/mount_9p`) with `nbmake`, installs into the
   bootstrap DESTDIR, and tars the result → `obj/smolset.<arch>.tar.xz`.
-- **Ingress**: `assets/{amd64,i386,aarch64}/` holds `smolbsd` (kernel,
+- **Publish site**: `assets/{amd64,i386,aarch64}/` holds `smolbsd` (kernel,
   renamed — it carries more than upstream now), its `smolbsd.sha256`,
   and `smolset.tar.xz`.
 - **Consumer** (smolBSD): `kernfetch` validates kernel + sha256;
