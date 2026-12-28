@@ -316,8 +316,10 @@ dma_fence_context_alloc(unsigned n)
  *	  defined to be a > b as unsigned 64-bit integers.
  *
  *	- For fence ops with 32-bit sequence numbers, this is defined
- *	  to mean that the 32-bit unsigned difference a - b is less
- *	  than INT_MAX.
+ *	  in time_after32 style: the 32-bit signed difference a - b is
+ *	  strictly positive (i.e. a is between 1 and INT_MAX past b).
+ *	  Equality must be false: callers such as virtio's event process
+ *	  signal-then-del walk rely on is_later(x, x) being false.
  */
 bool
 __dma_fence_is_later(uint64_t a, uint64_t b, const struct dma_fence_ops *ops)
@@ -326,7 +328,7 @@ __dma_fence_is_later(uint64_t a, uint64_t b, const struct dma_fence_ops *ops)
 	if (ops->use_64bit_seqno)
 		return a > b;
 	else
-		return (unsigned)a - (unsigned)b < INT_MAX;
+		return (int32_t)((uint32_t)b - (uint32_t)a) < 0;
 }
 
 /*
@@ -335,8 +337,8 @@ __dma_fence_is_later(uint64_t a, uint64_t b, const struct dma_fence_ops *ops)
  *	True if the sequence number of fence a is later than the
  *	sequence number of fence b.  Since sequence numbers wrap
  *	around, we define this to mean that the sequence number of
- *	fence a is no more than INT_MAX past the sequence number of
- *	fence b.
+ *	fence a is between 1 and INT_MAX past the sequence number of
+ *	fence b (never when a and b are equal).
  *
  *	The two fences must have the context.  Whether sequence numbers
  *	are 32-bit is determined by a.
