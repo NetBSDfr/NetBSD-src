@@ -215,6 +215,10 @@ sync_file_get_fence(int fd)
 
 	if ((fp = fd_getfile(fd)) == NULL)
 		return NULL;
+	if (fp->f_ops != &sync_file_ops) {
+		fd_putfile(fd);
+		return NULL;
+	}
 	sf = fp->f_data;
 	fence = dma_fence_get(sf->sf_fence);
 	fd_putfile(fd);
