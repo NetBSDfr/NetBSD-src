@@ -174,6 +174,7 @@ def handle(c, size, mtype, tag, rd):
         half = max(1, len(data) // 2) if FAULT == "write_short" else len(data)
         buf[off:off + half] = data[:half]      # short fault: store only half
         node.data = bytes(buf)
+        log(f"Twrite fid={fid} off={off} cnt={cnt} stored={half} len={len(node.data)}")
         wr(c, 11, 119, tag, struct.pack("<I", half))
     elif mtype == 114:  # Tcreate: fid[4] name[s] perm[4] type[1] [ext[s] dotu]
         fid = rd.u32(); name = rd.st(); perm = rd.u32(); rd.u8()

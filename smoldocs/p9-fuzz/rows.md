@@ -5,6 +5,10 @@ Run: `FAULT=<row> FUZZPORT=9700 FUZZLOG=<record> python3 fuzzsrv.py`
 Guest: `mount_9p -u -p 9700 10.0.2.2:/ /mnt9p` (dotu; add no -c). Assumes guest
 can reach host on 9700 (SLIRP 10.0.2.2; peer knows rig net). Old-vs-new A/B:
 mount_9p md5 23cf65bd (image, shipped) vs 4920a9ef (out/mount_9p-validate).
+TTL era (2026-12-28): the repo copy of fuzzsrv.py (this dir) is the tested
+one, md5 eb5cd05efb76b80529bbbfb60f91dcd4 — adds Twrite(off,cnt,stored)
+logging to FUZZLOG. Current-era clients: 6d306d92c38 code (binary dc67635c)
+plus the write-continuation follow-up (wcont, see pf-write-short).
 
 ## Row grammar (extend peer driver with these lines; host computes verdict)
 SAFETY <row-id> mount=<ok|fail|hang> daemon=<alive|dead|gone> rc_ls=<n> rc_cat=<n>
@@ -27,12 +31,17 @@ Host keeps FUZZLOG per row as the record artifact (server-side protocol view).
 | pf-frame-huge | frame_huge | mount=fail (EPROTO/EIO), daemon=gone, no guest OOM | hang (waiting 32MB) or OOM churn |
 | pf-frame-tiny | frame_tiny | mount=fail, daemon=gone | crossed tags: hang or wrong-data md5=differ |
 | pf-read-ovr | read_ovr | rc_cat nonzero (EIO) from P2; daemon=alive; P6 ok | overrun of kernel buf: garbage md5, possible crash |
-| pf-write-short | write_short | P3 rc_cp=0, md5 match (kernel retries rest; server stores half per attempt until complete) | cp fails: "Protocol error" (EPROTO) |
+| pf-write-short | write_short | P3 rc_cp=0, md5 match — daemon continues short R_WRITEs inline until complete (FUZZLOG shows the halving Twrite chain converging, 18 Twrite for one 64 KB write, ends cnt=1 stored=1); kernel retries remain backstop only. Verified: fuzz-finalA-write-short-20261228-1049.log (c594f08c); re-verified on the reconstruction 090df951 (commit `05969c5f62c`): final-WS-wcont-20261228-1127 and -1133, 18/18 tuples equal across two boots | cp fails: "Protocol error" (EPROTO) |
 | pf-stat-drift | stat_drift | rc_ls!=0 or truncated-but-bounded list; no hang; daemon=alive | unbounded-ish parse: possible hang/wrong entries |
 
 Note pf-write-short nuance: with FAULT active forever, old binary's EPROTO is
 visible immediately; new binary converges (each retry writes half again -> file
 completes). md5 match = PASS either way for new; old FAILs at first cp.
+Pre-continuation TTL binaries (dc67635c) FAIL this row differently: rc=0 but
+the tail is LOST (size stuck mid-file, final-A probes: final-WS-dc67635c-20261228-1049)
+because FS_TTL lets the vnode reclaim with dirty pages; this is why the
+daemon-side continuation is load-bearing, not cosmetic (upstream hazard:
+puffs FS_TTL + genfs reclaim drops dirty pages).
 
 ## Verdict notes (agreed 2026-12-27, post re-pin)
 - A/B binaries: old = image /usr/sbin/mount_9p (23cf65bd), new = staged
@@ -86,6 +95,53 @@ Row set (re-specced 2026-12-27 after fi-mv ran VACUOUS):
   never hangs on stat/ls after. Kernel-independent (TCP FIN delivered; the
   stalled-request reaper 2b1d6e2fc5c only covers silent stalls) - run once
   with shipped and once with staged mount_9p for the daemon-side delta.
+
+### TTL-era re-specs (attrcache mount, `-o ttl=1`, 2026-12-28)
+Visibility of host-side changes is now bounded by the cache lifetime,
+per the signed-off staleness contract: errors must appear within
+ttl+epsilon (practically <=~1.2 s at ttl=1), never a sustained
+stale-success window.
+- fi-mv (TCP-lane writer shape, TTL mount): reader failure onset
+  +526->+651 ms after mv-away (ttl-fimvb-20261228-1031); ENOENT is
+  immediate post-expiry — the puffs kernel never negative-caches
+  ENOENT under FS_TTL (puffs_vnops.c ~512) — and there is NO extra
+  ENOENT window after restore beyond ttl.
+- fi-chmod (TTL mount): chmod 000 visible to the probe within
+  ttl+eps, measured +482->+596 ms (ttl-fichmodu-20261228-1034,
+  PROBEUID=1000 proof line in record). The probe MUST run as a
+  non-root uid: root bypasses DAC and makes the row vacuous.
+- fi-kill is unchanged by the TTL client: shape preserved, w23/r24
+  tallies identical to the pre-TTL pin (safety-fi-kill-new-20261228-1042).
+- Concurrency guard (A3 regression class): 20/20 mount-hammer boots
+  dmesg-clean under FS_TTL (ttl-hammer-20261228-1055.raw.txt; the
+  earlier -1044 was a harness false-fail, not a crash).
+
+## Harness rules (learned the expensive way, 2026-12-28, ~25 min lost)
+- DAC-visibility probes (chmod/search-perm rows) MUST run as a
+  non-root uid; keep the PROBEUID proof line in the record.
+- NetBSD `su` has no `-s`/`-c`: drive fixtures as a real user with
+  a `/bin/sh` script file instead.
+- pty markers: never grep for literal marker strings — the echoed
+  command line self-matches. Use computed values (or inverted
+  markers) for completion detection. Root's shell is bash: its
+  readline redraw can fake "continuation" lines in captures.
+- The boot wrapper backgrounds qemu; killing only the wrapper
+  process LEAKS THE VM, which holds the image lock and turns every
+  later boot into "focus FAILED". pidfile-kill the qemu pid on
+  every exit path, or use harness-native backgrounding.
+- fuzzsrv `--selfcheck` must PASS in-record before any FAULT row;
+  fixture files carry hardcoded atime/mtime=1700000000
+  (fuzzsrv.py:53-58), so `ls` shows 2023-11-14 dates — a follow-up
+  should refresh mtime on Twrite.
+- Kill/fault rows must PROVE the server they kill is the one
+  serving the mount: before injection check the port was free,
+  the fuzzsrv child is alive, and the mount rc is value-checked
+  (`MRC rc=0`). A stale server left on the port produces all-OK
+  I/O after "kill" = false PASS (cost one discarded fi-kill
+  attempt, -1127 boot).
+- Row gates must not pin wire literals that vary per session: Twrite
+  fid numbers shift (16 vs 8) — compare (off,cnt,stored) tuples
+  fid-agnostically.
 Safety contract for all error-expected rows (verdict=PASS):
   - while gone: rc != 0 within watchdog (error, NEVER hang=124)
   - after restore: fresh IO rc=0; steady sha unchanged from boot pin

@@ -349,17 +349,18 @@ paid full protocol cost per operation. A `stat` of every file in a
 each one an interrupt — with zero caching, even `ls` twice in one
 second did twice the work. Two levers, both shipped this round.
 
-**Status (2026-12-27):** the TTL-cache + 128 KB-msize round described
-in §6.1–6.2 was reverted the same week (`fffb8361bf7`) — TTL made
-vnodes reclaimable while readdir dir-fids were open, firing the
-reclaim assert and killing the daemon. That exact blocker has since
-been fixed (`de0a74e3a04` clunks surviving dirfids instead of
-asserting), so the design notes below remain a safe base for the A3
-re-design. Shipped stack today: uncached, msize 16 K both sides,
-readlink 22/23 kept. Current numbers: `perf-baseline{,2}-20261227`
-and the §6.4 status note.
+**Status (2026-12-28):** both levers described in §6.1–6.2 are
+**landed** again, on top of the blocker fix that forced the first
+revert: msize 16 K → 64 K paired across kernel+client
+(`ee259f33753`), and the attribute/name TTL cache re-landed as
+`-o ttl=N` (`6d306d92c38`, namecache now default-on, `-C` retired).
+The 2026-12-27 revert of the old round (`fffb8361bf7`) had fired the
+reclaim assert with readdir dir-fids open; `de0a74e3a04` clunks
+surviving dirfids instead of asserting. Fresh rig-verified numbers
+are in §6.5; the §6.4 table and its status note stand as the
+historical record of the first caching era.
 
-### 6.1 Attribute caching with a TTL (decision reversal; since reverted)
+### 6.1 Attribute caching with a TTL (decision reversal; re-landed 2026-12-28, see §6.5)
 
 §5 used to say "no attr caching (staleness > speed)". That was right
 when there was nothing to tune; there now is. mount_9p sets
@@ -369,10 +370,10 @@ keeps attributes fresh for TTL seconds; the daemon still mirrors
 writes, so self-invalidation is unchanged. Worst case staleness for
 host-side changes is now bounded and *chosen*: 1 second, by default,
 down from "forever, in the old mirror code" and up from "nothing".
-A mount-time print states the effective TTL and msize.
+(The re-land dropped the A3-era stats/SIGINFO machinery and its
+mount-time print; the mount takes the TTL from `-o ttl=N` silently.)
 
-### 6.2 msize 16 KB → 128 KB (since reverted; note: client now also
-min-caps the server's echoed msize — validate-counts patch)
+### 6.2 msize 16 KB → 128 KB (re-landed at 64 KB, `ee259f33753`; the client also min-caps the server's echoed msize — validate-counts patch)
 
 `P9P_DEFREQLEN` (client) and `VIO9P_MAX_REQLEN` (kernel) move
 together: one 128 KB READ replaces eight 16 KB ones. The kernel pool
@@ -382,6 +383,11 @@ msize capping (it rejects only < 8192 and the transport limit is
 TVERSION, so a stingier server just gets a smaller pipe. The real
 win is bulk data; the microbench below barely notices, being
 latency-bound.
+
+What actually landed is **64 KB, not 128**: the kernel is the wall
+(uio cap, ring DMA, `VIO9P_NREQ` slots), so `VIO9P_MAX_REQLEN` and
+`P9P_DEFREQLEN` moved 16 K → 64 K together, their comment pinning
+them as a must-match pair. The pool stays 8 × 2 × 64 KB ≈ 1 MB.
 
 ### 6.3 The bug hunt: three fixes found via stalls
 
@@ -445,6 +451,60 @@ attr caching bought — keep it in mind for the A3 re-design.
 A whole `test.sh` (all of §3) now finishes in ~50 s of guest time,
 down from a run that used to take minutes before caching existed
 (also a caching-era figure).
+
+### 6.5 Consolidated baselines (2026-12-28, current stack)
+
+Rig identity behind these numbers: kernel SMOL #46 (`fb609bb716d9`)
+in image `08d0443226e4` — whose `/usr/sbin/mount_9p` is **still the
+shipped pre-64K `23cf65bd`** (a new-client image re-bake is an open
+shipping step); every newer client was /tmp-staged behind an md5
+gate in-guest, so the measurements below are valid. All records
+under `maki/p9-probe/`.
+
+A/B same-boot, TTL=1 + 64K client (`dc67635c`) vs shipped no-cache
+16K (`23cf65bd`) — `perf-ttl-20261228-1034.summary.txt`,
+`perf-ttlvaru-20261228-1041.raw.txt`:
+
+| bench                  | no-cache 16K | TTL 1 + 64K | ratio  |
+|------------------------|--------------|-------------|--------|
+| ls_warm (500 files)    |     2.45 s   |    0.26 s   | 9.4×   |
+| ls_cold (500 files)    |     2.11 s   |    0.84 s   | 2.5×   |
+| stat_par (500, parallel) |     8.83 s   |    0.03 s   | penalty gone |
+| cat_small (per op)     |    1.69 ms   |   0.82 ms   | 2.1×   |
+| unlink500              |     2.48 s   |    1.72 s   | 1.4×   |
+| varu hot stat (per op) |     1.0 ms   |    0.6 ms   | 1.7×   |
+| write500               |          —   |     parity  | writes stay uncached |
+
+Cite-with-care, from the same runs: same-binary COLD control pairs
+agree within 10 ms — cache-neutrality proof only, never as a per-op
+roundtrip cost (they are fork/exec dominated); `stat_glob` under
+TTL is warm-contaminated and is not cited per-op. The varu 1.7× is
+a hot-loop figure, not a structural win.
+
+Bulk (msize64k era, `perf-64k-*` records; kernel `ee259f33753`):
+
+| bulk_write_8m  | 28.6 → **40.0 MB/s** (+40%; kernel-alone +12%) |
+|----------------|-----------------------------------------------|
+| controls       | ffs 266.7 MB/s · tmpfs 800 MB/s               |
+
+Bulk **read** remains unmeasured: the warm-UBC method bug makes
+second-pass reads local (fix pending). The bulk **write** cell of
+bench2 turned out to carry the same disease, now reconciled
+(same-boot A/B, final-BW-wcont-20261228-1127.raw.txt):
+`bulk_write_8m` (`dd bs=65536 count=128 && sync` under
+`/usr/bin/time -p`) reports 0.05–0.06 s (~133–160 MB/s) for **both**
+client eras — different stacks cannot agree on one number, and rc=0
+with correct 8388608-byte size — because dd returns at the
+page-cache copy and `sync` does not wait for puffs writeback to
+drain. bench2's bulk_write_8m is therefore disqualified as a
+9-pipe measurement; the msize64k-method **40.0 MB/s stands** as the
+bulk figure. A `conv=fsync` re-run (the same class of fix as the
+read-method bug) is queued.
+
+Structural ceiling that caching does not remove: one daemon,
+≈870 metadata ops/s, 1.1–1.5 ms RTT floor; parallel metadata was
+0.81× serial pre-cache (lever 3, multi-threaded daemon, parked by
+decision).
 
 ---
 
