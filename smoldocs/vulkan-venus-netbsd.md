@@ -177,3 +177,28 @@ Consequence for M2 proof: ioctl test covers blob create/map/unmap,
 CONTEXT_INIT params, ring submit + fence round-trip — no
 CREATE_TIMELINE case.
 
+
+### Phase 0a — coordination outcome (2026-12-28, Pierre Pronchery via user)
+
+Answers: tested **lavapipe and radv**, targeting all ICDs; binaries will
+land in pkgsrc, "2026Q4 branch soon"; extra **amdgpu firmware** imported
+(some intel fw may be missing); stack = **DRM 3.42 / Mesa 26.0.8**.
+rdna2 branches: dead WIP, ignore. He asked *"what's venus?"* — his kit
+has **zero virtio/venus content**.
+
+Consequences:
+
+- Our kernel port (2.1/2.2) is **standalone work** — no duplicate
+  porting risk, no shared kernel enablers to reconcile.
+- **M1 Vulkan = lavapipe binaries, kernel-independent** (software ICD,
+  no /dev/dri needed). smolBSD gets Vulkan the day his 2026Q4 binaries
+  publish. radv is the hardware path (RDNA); irrelevant to microvms but
+  part of his kit.
+- Guest **venus ICD (Mesa vulkan_virtio) is NOT in his plan**. Follow-up
+  ask (via user): enable `vulkan_drivers+=virtio` + ship
+  `virtio_icd.json` in the 2026Q4 Mesa build — one options line on his
+  side, unblocks our M3 binaries-only constraint. Fallback otherwise:
+  explicit user exception for an ICD build.
+- M3 check: pkgsrc Mesa 26.0.8 virtio ICD negotiates via
+  VIRTGPU_PARAM_*/capsets (feature-based, not DRM-version-based) — must
+  verify against our virtgpu driver on first contact.
