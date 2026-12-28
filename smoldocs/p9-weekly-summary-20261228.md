@@ -89,17 +89,33 @@ once, not repeatedly.
 
 ## Shipping status
 
-- Kernel: SMOL #46 (`fb609bb716d9`) — on the rig via the host kernel
-  slot (what qemu `-kernel` boots); published KDIST kernel/sidecar
-  still the Dec-3 era, republish pending user release decision.
-- Client: **shipped to the rig image** — smolset rebuilt
-  (`6e37f177`, packages `090df951`: 64K + TTL + write-continuation),
-  image rebuilt and boot-verified end-to-end: installed
-  `/usr/sbin/mount_9p == 090df951`, production lane auto-mounted at
-  boot in the default ttl path (`shipverify-20261228-1335`).
-  Verification subject `c58e6c05fb8dd506e66ec8f79bbe6a5c`;
-  predecessor preserved as `base-amd64.img.bak-20261228`.
-- Whole week's work pushed to `supasmol` (23 commits, tip
-  `e235ae376b7`).
+- **Kernels published** (2026-12-28 ~15:15 UTC), site digests matching
+  the locally verified build objects exactly: amd64 `smolbsd` =
+  SMOL #51 (`ed772119…`), amd64 `smolbsdx` (`b8bd541a…`), i386
+  `smolbsd` (`1fc9efb8…`); aarch64 kernel deliberately unchanged.
+  A standard unmodified image build now passes the kernel+sidecar
+  validation (kernfetch), closing the release mismatch.
+- Client: amd64 `smolset.tar.xz` republished (site tar `dfb6d7fb…`,
+  packaged `mount_9p` md5 `bc3d07b2…`). The publish flow rebuilds the
+  set via `mksmolset.sh`; `bc3d07b2` is proven equivalent to the
+  previously verified `090df951` (same compiler, byte-identical
+  normalized disassembly; only embedded `__FILE__` path forms
+  differ), and becomes the shipped-client baseline.
+- Final gate on a freshly built production image (true pre-boot hash
+  `bb1c2868…`, subject hashes taken before the writer is quiesced are
+  meaningless — image md5 is boot-unstable): installed client
+  `bc3d07b2` by direct in-image probe, production lane auto-mounted
+  at boot, read/write smoke verified on both ends, guest
+  `uname -a` `(SMOL) #51` (`finalgate-fg-20261228-1530.raw.txt`).
+- aarch64 set republished 15:41 UTC (`mount_9p` md5 `da5893d2…`,
+  TTL era): the earlier stale publish traced to the hand-built
+  `wsfb_drv.so` list entry (present in the list but in no shipped
+  tar) aborting the set build before the tar was written, so the
+  publish script re-uploaded whatever tar `obj/` held; the entry is
+  now commented with a hazard note, and the manual `wsfb_drv.so`
+  build remains open backlog. Notably the concurrent amd64 rebuild
+  reproduced the client `bc3d07b2…` bit-for-bit: the rebuild path is
+  deterministic and the baseline stands unchanged.
+- Whole week's work pushed to `supasmol`.
 - Upstream-notes draft: 5 candidate upstream items + 1 resolved
   non-finding (`/tmp/intercom/p9-verify/upstream-notes-draft.md`).
