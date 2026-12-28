@@ -62,6 +62,15 @@ typedef uint32_t p9pfid_t;
 
 /* default kernel attribute/name cache lifetime, seconds (-o ttl=N) */
 #define P9P_DEF_TTL	1
+
+/*
+ * Continuation budget for short R_WRITE responses within one VOP
+ * write: keep pushing the remainder while the server stores bytes,
+ * but do not spin forever behind a pathological one-byte-per-RTT
+ * server; past the budget the caller gets the usual short-write
+ * report and decides.
+ */
+#define P9P_MAX_SHORTS	128
 #define P9P_INVALFID	0
 #define P9P_ROOTFID	1
 

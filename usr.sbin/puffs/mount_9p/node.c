@@ -651,6 +651,7 @@ puffs9p_node_write(struct puffs_usermount *pu, void *opc, uint8_t *buf,
 	struct p9pnode *p9n = pn->pn_data;
 	uint32_t chunk, count;
 	size_t nwrite;
+	int shorts = 0;
 
 	if (ioflag & PUFFS_IO_APPEND)
 		offset = pn->pn_va.va_size;
@@ -689,10 +690,20 @@ puffs9p_node_write(struct puffs_usermount *pu, void *opc, uint8_t *buf,
 		*resid -= count;
 		nwrite += count;
 
-		/* short R_WRITE is legal; report a partial write
-		   instead of failing the whole request */
-		if (count < chunk)
-			break;
+		/*
+		 * Short R_WRITE is legal, but breaking out here would
+		 * strand the dirty tail: under FS_TTL the vnode goes
+		 * inactive -> reclaim right after this VOP and genfs
+		 * drops the unwritten pages.  Keep pushing the
+		 * remainder while the server stores bytes; count == 0
+		 * means no progress, so report the partial write then,
+		 * and the budget keeps a pathological server from
+		 * wedging us.
+		 */
+		if (count < chunk) {
+			if (count == 0 || ++shorts > P9P_MAX_SHORTS)
+				break;
+		}
 
 		p9pbuf_recycleout(pb);
 	}
