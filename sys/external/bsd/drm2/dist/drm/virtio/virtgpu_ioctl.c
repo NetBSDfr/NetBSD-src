@@ -292,6 +292,10 @@ static int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 
 	virtio_gpu_cmd_submit(vgdev, buf, exbuf->size,
 			      vfpriv->ctx_id, buflist, out_fence);
+
+	/* the cmd queue holds its own reference from virtio_gpu_fence_emit;
+	 * drop the allocation reference (as upstream) */
+	dma_fence_put(&out_fence->f);
 	return 0;
 
 out_memdup:
