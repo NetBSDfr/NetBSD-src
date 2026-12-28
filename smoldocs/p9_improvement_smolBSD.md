@@ -445,7 +445,7 @@ binary; warm passes now cost the same as cold. The current
 baselines are the `perf-baseline{,2}-20261227` runs: stat ≈1.3 ms/op
 (±10%), single-thread ceiling ≈880 stat-ops/s, parallel metadata
 −18–20% (one daemon, confirmed twice), bulk write 28.6 MB/s vs
-tmpfs 114 / ffs 200. The table stays as a record of what client-side
+tmpfs 114 / ffs 200 (bulk figures since superseded — see §6.5). The table stays as a record of what client-side
 attr caching bought — keep it in mind for the A3 re-design.
 
 A whole `test.sh` (all of §3) now finishes in ~50 s of guest time,
@@ -481,25 +481,40 @@ roundtrip cost (they are fork/exec dominated); `stat_glob` under
 TTL is warm-contaminated and is not cited per-op. The varu 1.7× is
 a hot-loop figure, not a structural win.
 
-Bulk (msize64k era, `perf-64k-*` records; kernel `ee259f33753`):
+Bulk data — final, independent-clock verified (same-boot A/B
+`ab-bulk-20261228-1223`, host size-polling `bulkdrain-poll-*`, cold
+read `coldread-20261228-1232`; kernel `fb609bb716d9`, client
+`6d306d92c38` + write-continuation):
 
-| bulk_write_8m  | 28.6 → **40.0 MB/s** (+40%; kernel-alone +12%) |
-|----------------|-----------------------------------------------|
-| controls       | ffs 266.7 MB/s · tmpfs 800 MB/s               |
+| 8 MiB (dd bs=65536 count=128 && sync) |                              |
+|---------------------------------------|------------------------------|
+| shipped 16 K client                   | ~95 MB/s (host t100 0.120 s) |
+| 64 K client                           | ~145–191 MB/s (host t100 0.072 s) |
+| **msize64k win**                      | **1.67×** (host clock)       |
+| cold 8 MiB read, 64 K client          | **186.4 MB/s**               |
+| controls (same boot)                  | ffs 364.7 · tmpfs 599.2 MB/s |
 
-Bulk **read** remains unmeasured: the warm-UBC method bug makes
-second-pass reads local (fix pending). The bulk **write** cell of
-bench2 turned out to carry the same disease, now reconciled
-(same-boot A/B, final-BW-wcont-20261228-1127.raw.txt):
-`bulk_write_8m` (`dd bs=65536 count=128 && sync` under
-`/usr/bin/time -p`) reports 0.05–0.06 s (~133–160 MB/s) for **both**
-client eras — different stacks cannot agree on one number, and rc=0
-with correct 8388608-byte size — because dd returns at the
-page-cache copy and `sync` does not wait for puffs writeback to
-drain. bench2's bulk_write_8m is therefore disqualified as a
-9-pipe measurement; the msize64k-method **40.0 MB/s stands** as the
-bulk figure. A `conv=fsync` re-run (the same class of fix as the
-read-method bug) is queued.
+The pipe now carries roughly 45% of ffs on writes and the same
+magnitude on cold reads. The method history of these cells is on
+record because every intermediate verdict was wrong:
+
+1. perf-64k's 40.0 MB/s (and §6.4's 28.6) came from an un-auditable
+   timing variant — retired, do not re-cite.
+2. dd+sync's fast (~0.05 s) numbers were then "disqualified as
+   page-cache copies" — refuted by the host-clock poller: the export
+   file reached full size *before* dd returned (74.5 ms), sync waits
+   for the drain, the fast numbers were real.
+3. the first "cold" reads were warm: `iflag=direct` passes a
+   capability gate yet is silently IGNORED on 9p mounts
+   (direct-on-warm == warm == 8.4 GB/s), and a guest-written file is
+   never re-read from the server at all (srvlog: 0 Tread frames).
+   Cold reads require a host-seeded file the guest never opened.
+   All read figures from `#3250267f0`-era runs, including one
+   briefly-proud "190.6 MB/s cold read", are retracted.
+
+Standard methods from here: writes = dd+sync with a host-poller spot
+check; cold reads = host-seeded files only; capability gates always
+pair with a behavior test.
 
 Structural ceiling that caching does not remove: one daemon,
 ≈870 metadata ops/s, 1.1–1.5 ms RTT floor; parallel metadata was

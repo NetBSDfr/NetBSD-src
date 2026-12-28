@@ -8,14 +8,15 @@
 #   read_ovr        R_read payload+count = requested+4096 (F1: overrun of kernel buf)
 #   write_short     R_write count = chunk/2, honest partial store (F2: short write)
 #   stat_drift      R_read dir stats declare legacy size on dotu wire (F5: alignment)
-import os, socket, struct, sys, hashlib
+import os, socket, struct, sys, hashlib, time
 
 FAULT = os.environ.get("FAULT", "none")
 PORT = int(os.environ.get("FUZZPORT", "9700"))
 LOG = open(os.environ.get("FUZZLOG", "/tmp/fuzzsrv.log"), "w", buffering=1)
 
 def log(*a):
-    LOG.write(" ".join(str(x) for x in a) + "\n")
+    # ts appended (not prepended): row parsers anchor on line starts
+    LOG.write(" ".join(str(x) for x in a) + f" ts={time.monotonic():.6f}\n")
 
 # ---------------------------------------------------------------- fs tree
 class N:

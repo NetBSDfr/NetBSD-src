@@ -142,6 +142,20 @@ stale-success window.
 - Row gates must not pin wire literals that vary per session: Twrite
   fid numbers shift (16 vs 8) — compare (off,cnt,stored) tuples
   fid-agnostically.
+- Bulk writes on fuzzsrv are 2 Twrite lines per 64 KiB record
+  (65504 + 32 split): N records => 2N lines, offsets unique and
+  strictly monotonic, final len exact.
+- NetBSD `date` has NO `%N`: no nanosecond guest clocks, and integer
+  seconds can't bracket sub-second deltas. Independent timing means:
+  host-side size poller (writes) or server-side ts= frames (TCP).
+- A capability gate is not a capability: `iflag=direct` opens fine
+  yet is silently ignored on 9p mounts (direct-on-warm == warm
+  == 8.4 GB/s); `oflag=direct` fails rc=1 with an odd ENOENT
+  (mechanism unresolved, out of scope). Pair any capability probe
+  with a behavior test (cold-vs-warm numbers).
+- Reads of guest-written data NEVER hit the server (UBC keeps the
+  dirty data; srvlog shows 0 Tread). Measure honest cold reads only
+  on files the guest never opened — seed them from the host side.
 Safety contract for all error-expected rows (verdict=PASS):
   - while gone: rc != 0 within watchdog (error, NEVER hang=124)
   - after restore: fresh IO rc=0; steady sha unchanged from boot pin
