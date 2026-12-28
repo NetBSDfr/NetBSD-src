@@ -59,6 +59,9 @@ typedef uint32_t p9pfid_t;
  * caps bulk transfers at the smaller value.
  */
 #define P9P_DEFREQLEN	(64*1024)
+
+/* default kernel attribute/name cache lifetime, seconds (-o ttl=N) */
+#define P9P_DEF_TTL	1
 #define P9P_INVALFID	0
 #define P9P_ROOTFID	1
 
@@ -111,6 +114,8 @@ struct puffs9p {
 	p9pfid_t root_fid;	/* server fid of the mount root */
 
 	size_t maxreq;		/* negotiated with server */
+
+	int ttl;		/* kernel cache TTL seconds, 0 = caching off */
 
 	int protover;
 	int server;

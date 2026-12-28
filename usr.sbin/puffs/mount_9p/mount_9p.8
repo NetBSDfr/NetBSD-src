@@ -31,14 +31,14 @@
 .Nd mount a file server using the 9P resource sharing protocol
 .Sh SYNOPSIS
 .Nm
-.Op Fl 46Csu
+.Op Fl 46su
 .Op Fl o Ar options
 .Op Fl p Ar port
 .Oo Ar user Ns Li \&@ Oc Ns Ar host Ns Op Li \&: Ns Ar path
 .Ar mount_point
 .Nm
 .Fl c
-.Op Fl Csu
+.Op Fl su
 .Op Fl o Ar options
 .Ar device
 .Ar mount_point
@@ -84,10 +84,6 @@ to use IPv4 addresses only.
 Forces
 .Nm
 to use IPv6 addresses only.
-.It Fl C
-Permit the kernel to cache pathname components.
-By default every time the kernel does a lookup for a component name,
-the file server will be consulted.
 .It Fl c
 Interpret
 .Ar special
@@ -100,6 +96,29 @@ See documentation for the
 .Fl o
 option to
 .Xr mount 8 .
+In addition to the standard options,
+.Nm
+understands:
+.Pp
+.Bl -tag -width "Cm nonamecache" -compact
+.It Cm ttl Ns Ar =N
+Kernel-cached attributes and name cache entries from this server
+are considered valid for
+.Ar N
+seconds; the default is 1.
+Host-side changes take up to
+.Ar N
+seconds to become visible; changes made through this mount
+invalidate the cache immediately.
+.Cm ttl=0
+(or
+.Cm noattrcache )
+disables daemon-provided cache lifetimes.
+.It Cm nonamecache
+Do not cache name-to-vnode mappings; every path component is
+looked up at the server.
+Attribute TTLs still apply.
+.El
 .It Fl p Ar port
 Use the specified TCP port.
 By default

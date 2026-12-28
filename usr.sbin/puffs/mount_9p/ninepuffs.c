@@ -64,8 +64,22 @@ usage(void)
 	    "[user@]server[:path] mountpoint\n", getprogname());
 	fprintf(stderr, "       %s -c [-su] [-o mntopts] device mountpoint\n",
 	    getprogname());
+	fprintf(stderr, "mntopts: ttl=N (cache TTL seconds, default %d), "
+	    "nocache, nonamecache\n", P9P_DEF_TTL);
 	exit(1);
 }
+
+/*
+ * Standard puffs options plus mount_9p's own "ttl", whose value is
+ * read back with getmntoptstr() after getmntopts().  The standard
+ * "nonamecache" clears name->vnode caching while attributes keep
+ * their TTL; "nocache" turns caching off entirely.
+ */
+static const struct mntopt mopts[] = {
+	PUFFSMOPT_STD,
+	{ "ttl",		0, 0, 1 },
+	MOPT_NULL
+};
 
 /*
  * TCP connection to 9P file server.
@@ -150,7 +164,8 @@ main(int argc, char *argv[])
 	int detach;
 	int protover;
 	int server;
-	bool cachename = false;
+	const char *tv;
+	int ttl = P9P_DEF_TTL;
 
 	setprogname(argv[0]);
 
@@ -168,7 +183,7 @@ main(int argc, char *argv[])
 	protover = P9PROTO_VERSION;
 	server = P9P_SERVER_TCP;
 
-	while ((ch = getopt(argc, argv, "46cCo:p:su")) != -1) {
+	while ((ch = getopt(argc, argv, "46co:p:su")) != -1) {
 		switch (ch) {
 		case '4':
 			family = AF_INET;
@@ -185,13 +200,18 @@ main(int argc, char *argv[])
 		case 'c':
 			server = P9P_SERVER_CDEV;
 			break;
-		case 'C':
-			cachename = true;
-			break;
 		case 'o':
-			mp = getmntopts(optarg, puffsmopts, &mntflags, &pflags);
+			mp = getmntopts(optarg, mopts, &mntflags, &pflags);
 			if (mp == NULL)
 				err(1, "getmntopts");
+			tv = getmntoptstr(mp, "ttl");
+			if (tv != NULL) {
+				char *ep;
+				ttl = (int)strtol(tv, &ep, 10);
+				if (*ep != '\0' || ttl < 0)
+					errx(EXIT_FAILURE, "invalid ttl `%s'",
+					    tv);
+			}
 			freemntopts(mp);
 			break;
 		case 'p':
@@ -218,8 +238,16 @@ main(int argc, char *argv[])
 		detach = 0;
 	pflags |= PUFFS_KFLAG_WTCACHE | PUFFS_KFLAG_IAONDEMAND;
 
-	if (!cachename)
-		pflags |= PUFFS_KFLAG_NOCACHE_NAME;
+	/*
+	 * Attribute and name lifetimes are TTL-driven and on by
+	 * default.  -o ttl=0, nocache or noattrcache turn the
+	 * daemon-side TTL off (kernel reverts to its stock, unbounded
+	 * behavior); nonamecache is carried by the standard flag.
+	 */
+	if (pflags & (PUFFS_KFLAG_NOCACHE | PUFFS_KFLAG_NOCACHE_ATTR))
+		ttl = 0;
+	if (ttl > 0)
+		pflags |= PUFFS_KFLAG_CACHE_FS_TTL;
 
 	PUFFSOP_INIT(pops);
 
@@ -230,7 +258,9 @@ main(int argc, char *argv[])
 	PUFFSOP_SET(pops, puffs9p, node, lookup);
 	PUFFSOP_SET(pops, puffs9p, node, readdir);
 	PUFFSOP_SET(pops, puffs9p, node, getattr);
+	PUFFSOP_SET(pops, puffs9p, node, getattr_ttl);
 	PUFFSOP_SET(pops, puffs9p, node, setattr);
+	PUFFSOP_SET(pops, puffs9p, node, setattr_ttl);
 	PUFFSOP_SET(pops, puffs9p, node, create);
 	PUFFSOP_SET(pops, puffs9p, node, open);
 	PUFFSOP_SET(pops, puffs9p, node, mkdir);
@@ -255,6 +285,7 @@ main(int argc, char *argv[])
 	memset(&p9p, 0, sizeof(p9p));
 	p9p.maxreq = P9P_DEFREQLEN;
 	p9p.nextfid = 1;
+	p9p.ttl = ttl;
 	p9p.protover = protover;
 	p9p.server = server;
 

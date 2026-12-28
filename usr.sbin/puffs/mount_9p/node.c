@@ -87,6 +87,32 @@ do_getattr(struct puffs_usermount *pu, struct puffs_node *pn, struct vattr *vap)
 	RETURN(rv);
 }
 
+/*
+ * Hand the kernel both the attributes of a new node plus their
+ * lifetimes so that it can answer later stat() and namei() calls
+ * without a roundtrip.  cache_va == false marks the attributes as
+ * provisional (e.g. a file about to be opened for writing: the
+ * kernel never flushes its attribute mirror on write), in which
+ * case nothing is cached at all.
+ */
+static void
+p9p_newinfo_fillva(struct puffs_usermount *pu, struct puffs_newinfo *pni,
+	struct vattr *vap, bool cache_va)
+{
+	struct timespec ts;
+
+	ts.tv_sec = ((struct puffs9p *)puffs_getspecific(pu))->ttl;
+	ts.tv_nsec = 0;
+
+	puffs_newinfo_setva(pni, vap);
+	if (!cache_va)
+		ts.tv_sec = 0;
+	puffs_newinfo_setvattl(pni, &ts);
+	puffs_newinfo_setcnttl(pni, &ts);
+	/* NOTE: a zero timespec means "not cached" (TTL_VALID in
+	 * puffs_vnops.c), so this is a no-op when ttl=0 */
+}
+
 int
 puffs9p_node_getattr(struct puffs_usermount *pu, void *opc, struct vattr *vap,
 	const struct puffs_cred *pcr)
@@ -97,6 +123,29 @@ puffs9p_node_getattr(struct puffs_usermount *pu, void *opc, struct vattr *vap,
 	rv = do_getattr(pu, pn, &pn->pn_va);
 	if (rv == 0)
 		memcpy(vap, &pn->pn_va, sizeof(struct vattr));
+	return rv;
+}
+
+/*
+ * Same as getattr, but also hands the kernel a lifetime for the
+ * returned attributes: fresh for ttl seconds, then the next stat
+ * pays one roundtrip again.  A zero ttl (caching off) makes the
+ * kernel revalidate every time.
+ */
+int
+puffs9p_node_getattr_ttl(struct puffs_usermount *pu, void *opc,
+	struct vattr *vap, const struct puffs_cred *pcr,
+	struct timespec *va_ttl)
+{
+	struct puffs_node *pn = opc;
+	int rv;
+
+	rv = do_getattr(pu, pn, &pn->pn_va);
+	if (rv == 0) {
+		memcpy(vap, &pn->pn_va, sizeof(struct vattr));
+		va_ttl->tv_sec = ((struct puffs9p *)puffs_getspecific(pu))->ttl;
+		va_ttl->tv_nsec = 0;
+	}
 	return rv;
 }
 
@@ -164,6 +213,8 @@ puffs9p_node_lookup(struct puffs_usermount *pu, void *opc, struct puffs_newinfo 
 	puffs_newinfo_setvtype(pni, pn->pn_va.va_type);
 	puffs_newinfo_setsize(pni, pn->pn_va.va_size);
 	puffs_newinfo_setrdev(pni, pn->pn_va.va_rdev);
+	/* attributes are authoritative here: fresh off the wire */
+	p9p_newinfo_fillva(pu, pni, &pn->pn_va, true);
 
  out:
 	RETURN(rv);
@@ -376,6 +427,33 @@ puffs9p_node_setattr(struct puffs_usermount *pu, void *opc,
 		do_getattr(pu, pn, &pn->pn_va);
 	}
 
+	return rv;
+}
+
+/*
+ * setattr with the lifetime hint.  The mirror is refreshed by the
+ * call itself, so the result we hand back is authoritative: the
+ * kernel may cache it for ttl seconds without a wire roundtrip
+ * (self-invalidation on local changes is automatic this way).
+ */
+int
+puffs9p_node_setattr_ttl(struct puffs_usermount *pu, void *opc,
+	struct vattr *vap, const struct puffs_cred *pcr,
+	struct timespec *va_ttl, int flags)
+{
+	struct puffs_node *pn = opc;
+	int rv;
+
+	rv = puffs9p_node_setattr(pu, opc, vap, pcr);
+	if (rv == 0) {
+		/*
+		 * Hand back the refreshed mirror, not the request:
+		 * the server may have normalized what it stored.
+		 */
+		memcpy(vap, &pn->pn_va, sizeof(struct vattr));
+		va_ttl->tv_sec = ((struct puffs9p *)puffs_getspecific(pu))->ttl;
+		va_ttl->tv_nsec = 0;
+	}
 	return rv;
 }
 
@@ -694,6 +772,12 @@ nodecreate(struct puffs_usermount *pu, struct puffs_node *pn,
 	pn_new = newp9pnode_va(pu, vap, nfid);
 	qid2vattr(&pn_new->pn_va, &nqid);
 	puffs_newinfo_setcookie(pni, pn_new);
+	/*
+	 * Do not let the kernel cache these attributes: the file is
+	 * about to be opened for writing and the kernel does not
+	 * invalidate its attribute mirror on write.
+	 */
+	p9p_newinfo_fillva(pu, pni, &pn_new->pn_va, false);
 
  out:
 	RETURN(rv);
@@ -904,6 +988,7 @@ puffs9p_node_symlink(struct puffs_usermount *pu, void *opc,
 	 * and size 0 when creating the vnode anyway (puffs_vnop_symlink).
 	 */
 	puffs_newinfo_setcookie(pni, pn_new);
+	p9p_newinfo_fillva(pu, pni, &pn_new->pn_va, false);
 
  out:
 	RETURN(rv);
