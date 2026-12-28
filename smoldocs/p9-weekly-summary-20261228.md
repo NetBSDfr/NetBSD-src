@@ -89,11 +89,17 @@ once, not repeatedly.
 
 ## Shipping status
 
-- Kernel: SMOL #46 (`fb609bb716d9`) baked into the rig image.
-- Client: the new `mount_9p` (64K + TTL + continuation, `090df951`)
-  is verified but **not yet in the image** — re-bake is the open
-  shipping step.
-- 14 commits on `supasmol` (`078d7020b86 .. aa6ea521442`), all
-  unpushed pending user word.
+- Kernel: SMOL #46 (`fb609bb716d9`) — on the rig via the host kernel
+  slot (what qemu `-kernel` boots); published KDIST kernel/sidecar
+  still the Dec-3 era, republish pending user release decision.
+- Client: **shipped to the rig image** — smolset rebuilt
+  (`6e37f177`, packages `090df951`: 64K + TTL + write-continuation),
+  image rebuilt and boot-verified end-to-end: installed
+  `/usr/sbin/mount_9p == 090df951`, production lane auto-mounted at
+  boot in the default ttl path (`shipverify-20261228-1335`).
+  Verification subject `c58e6c05fb8dd506e66ec8f79bbe6a5c`;
+  predecessor preserved as `base-amd64.img.bak-20261228`.
+- Whole week's work pushed to `supasmol` (23 commits, tip
+  `e235ae376b7`).
 - Upstream-notes draft: 5 candidate upstream items + 1 resolved
   non-finding (`/tmp/intercom/p9-verify/upstream-notes-draft.md`).
