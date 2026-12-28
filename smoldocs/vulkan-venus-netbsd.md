@@ -154,3 +154,26 @@ Verified: amd64 SMOLX (banner `%ccontext_init`), amd64 SMOL, i386 SMOL.
 Remaining (2.3): timeline fences (`DRM_VIRTGPU_CREATE_TIMELINE`,
 in/out-fence arrays via `sync_file_create`).
 
+### 2.3 timeline fences — NOT APPLICABLE (settled 2026-12-28)
+
+The plan listed "timeline fences (`CREATE_TIMELINE`)" as the third uABI
+delta, attributed to "Linux 6.0, Rob Clark series". Empirical check
+(2026-12-28): `DRM_VIRTGPU_CREATE_TIMELINE` and `VIRTIO_GPU_F_TIMELINE`
+exist in **no Linux release** — not v6.1, not v6.10, not v6.15, not
+master. The Rob Clark series the plan refers to *is* the
+context-init / command-rings / per-context-fences work, landed here as
+**2.2**. A device timeline mode is still in virtio-spec/patch-review
+limbo upstream.
+
+Venus does not need a driver-specific timeline uABI either:
+VK_KHR_timeline_semaphore on Mesa virtio rides generic DRM syncobj
+timelines (drmSyncobjCreate/TimelineWait — no driver ioctl), and
+in/out fence fds (`VIRTGPU_EXECBUF_FENCE_FD_IN/OUT`, `sync_file`) plus
+ring-indexed fences (2.2) are already in place. 2.3 stays closed unless
+Pierre's unpublished set or the finalized virtio 1.3 spec says
+otherwise.
+
+Consequence for M2 proof: ioctl test covers blob create/map/unmap,
+CONTEXT_INIT params, ring submit + fence round-trip — no
+CREATE_TIMELINE case.
+
