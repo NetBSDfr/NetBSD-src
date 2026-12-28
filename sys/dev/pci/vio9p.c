@@ -73,7 +73,11 @@ __KERNEL_RCSID(0, "$NetBSD: vio9p.c,v 1.12 2025/04/22 05:56:25 ozaki-r Exp $");
 
 
 // Must be the same as P9P_DEFREQLEN of usr.sbin/puffs/mount_9p/ninepuffs.h
-#define VIO9P_MAX_REQLEN	(16 * 1024)
+// (64K: four 16K-era frames per frame.  Cost is DMA-bound: the request
+// pool stages 2*VIO9P_NREQ buffers of this size and the virtqueue
+// allocates per-slot areas accordingly -- ~1MB staging plus ring for
+// 64K, acceptable on any virtio host.)
+#define VIO9P_MAX_REQLEN	(64 * 1024)
 #define VIO9P_SEGSIZE		PAGE_SIZE
 #define VIO9P_N_SEGMENTS	(VIO9P_MAX_REQLEN / VIO9P_SEGSIZE)
 

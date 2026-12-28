@@ -51,7 +51,14 @@ typedef uint32_t p9pfid_t;
  */
 #define P9P_MINREQLEN	512
 
-#define P9P_DEFREQLEN	(16*1024)
+/*
+ * Frame size offered at Tversion; effective msize is the minimum of
+ * this and the server's.  Must be the same as VIO9P_MAX_REQLEN in
+ * sys/dev/pci/vio9p.c: that driver rejects writes and reads of a
+ * frame larger than it, so raising one without the other silently
+ * caps bulk transfers at the smaller value.
+ */
+#define P9P_DEFREQLEN	(64*1024)
 #define P9P_INVALFID	0
 #define P9P_ROOTFID	1
 
