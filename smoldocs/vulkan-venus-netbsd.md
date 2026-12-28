@@ -118,3 +118,39 @@ Remaining (2.2 / 2.3): `VIRTIO_GPU_F_CONTEXT_INIT` (capset + ioctl) and
 timeline fences (`CREATE_TIMELINE`, in/out-fence arrays through
 `sync_file_create`) — each its own feature commit.
 
+### 2.2 CONTEXT_INIT — ported 2026-12-28 (`venus-netbsd`)
+
+Feature bit 4 (`VIRTIO_GPU_F_CONTEXT_INIT`). Mirrors Linux v6.x refs:
+
+- **uapi**: `ring_idx` carved from the ctrl-header padding (with
+  `VIRTIO_GPU_FLAG_INFO_RING_IDX`), `ctx_create.context_init` (low byte
+  = capset id), `DRM_VIRTGPU_CONTEXT_INIT` (0x0b) with
+  CAPSET_ID/NUM_RINGS/POLL_RINGS_MASK params, execbuf `ring_idx` +
+  `VIRTGPU_EXECBUF_RING_IDX`, `VIRTGPU_PARAM_CONTEXT_INIT`,
+  `VIRTGPU_EVENT_FENCE_SIGNALED`.
+- **Deferred CTX_CREATE**: `driver_open` now only reserves the context
+  id; the CTX_CREATE command goes out at the first CONTEXT_INIT ioctl
+  or execbuffer, so the context can carry its capset id (`context_lock`
+  + `context_created` in fpriv). `get_capsets` validates capset ids and
+  builds `capset_id_mask` for CONTEXT_INIT validation.
+- **Multi-ring fences**: fences get `ring_idx` + `fence_id` +
+  per-context `base_fence_ctx + ring_idx` (dma-fence context from
+  NUM_RINGS); submit stamps `FLAG_INFO_RING_IDX` when the ring context
+  is not the default one. `event_process` switched to the per-context
+  algorithm (signal only same-context earlier seqnos) — the old
+  global-`last_seq` heuristic is wrong across rings; `signaled()` no
+  longer guesses. POLL_RINGS_MASK delivers `VIRTGPU_EVENT_FENCE_SIGNALED`
+  via `drm_event_reserve_init` when no out-fence fd is requested.
+- NetBSD adaptations: `linux_mutex_init/_destroy` (compat name clash);
+  `memdup_user` absent → kvmalloc + copy_from_user; no
+  `virtio_gpu_notify` in this tree (vqs kick directly) so the ioctl
+  omits it; the legacy `virtio_gpu_fence_alloc` call sites
+  (transfer×3, attach, cursor plane) pass `(fence_drv.context, 0)`.
+- Not ported (unneeded by venus): `VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs`
+  (param 7).
+
+Verified: amd64 SMOLX (banner `%ccontext_init`), amd64 SMOL, i386 SMOL.
+
+Remaining (2.3): timeline fences (`DRM_VIRTGPU_CREATE_TIMELINE`,
+in/out-fence arrays via `sync_file_create`).
+

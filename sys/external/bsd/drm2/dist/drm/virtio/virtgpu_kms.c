@@ -56,20 +56,8 @@ static void virtio_gpu_config_changed_work_func(struct work_struct *work)
 		      events_clear, &events_clear);
 }
 
-static int virtio_gpu_context_create(struct virtio_gpu_device *vgdev,
-				      uint32_t nlen, const char *name)
-{
-	int handle = ida_alloc(&vgdev->ctx_id_ida, GFP_KERNEL);
-
-	if (handle < 0)
-		return handle;
-	handle += 1;
-	virtio_gpu_cmd_context_create(vgdev, handle, nlen, name);
-	return handle;
-}
-
 static void virtio_gpu_context_destroy(struct virtio_gpu_device *vgdev,
-				      uint32_t ctx_id)
+					      uint32_t ctx_id)
 {
 	virtio_gpu_cmd_context_destroy(vgdev, ctx_id);
 	ida_free(&vgdev->ctx_id_ida, ctx_id - 1);
@@ -87,6 +75,7 @@ static void virtio_gpu_get_capsets(struct virtio_gpu_device *vgdev,
 				   int num_capsets)
 {
 	int i, ret;
+	bool invalid_capset_id = false;
 
 	vgdev->capsets = kcalloc(num_capsets,
 				 sizeof(struct virtio_gpu_drv_capset),
@@ -105,6 +94,24 @@ static void virtio_gpu_get_capsets(struct virtio_gpu_device *vgdev,
 			vgdev->capsets = NULL;
 			return;
 		}
+
+		/*
+		 * Capability ids are defined in the virtio-gpu spec and
+		 * are between 1 to MAX_CAPSET_ID, inclusive.
+		 */
+		if (!vgdev->capsets[i].id ||
+		    vgdev->capsets[i].id > MAX_CAPSET_ID)
+			invalid_capset_id = true;
+
+		if (invalid_capset_id) {
+			DRM_ERROR("invalid capset id %u\n",
+			    vgdev->capsets[i].id);
+			kfree(vgdev->capsets);
+			vgdev->capsets = NULL;
+			return;
+		}
+
+		vgdev->capset_id_mask |= 1ULL << vgdev->capsets[i].id;
 		DRM_INFO("cap set %d: id %d, max-version %d, max-size %d\n",
 			 i, vgdev->capsets[i].id,
 			 vgdev->capsets[i].max_version,
@@ -182,11 +189,16 @@ int virtio_gpu_init(struct drm_device *dev)
 		}
 	}
 
-	DRM_INFO("features: %cvirgl %cedid %cresource_blob %chost_visible\n",
+	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_CONTEXT_INIT)) {
+		vgdev->has_context_init = true;
+	}
+
+	DRM_INFO("features: %cvirgl %cedid %cresource_blob %chost_visible %ccontext_init\n",
 		 vgdev->has_virgl_3d      ? '+' : '-',
 		 vgdev->has_edid          ? '+' : '-',
 		 vgdev->has_resource_blob ? '+' : '-',
-		 vgdev->has_host_visible  ? '+' : '-');
+		 vgdev->has_host_visible  ? '+' : '-',
+		 vgdev->has_context_init  ? '+' : '-');
 
 	ret = virtio_find_vqs(vgdev->vdev, 2, vqs, callbacks, names, NULL);
 	if (ret) {
@@ -276,25 +288,30 @@ int virtio_gpu_driver_open(struct drm_device *dev, struct drm_file *file)
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_fpriv *vfpriv;
 	int id;
-	char dbgname[TASK_COMM_LEN];
 
 	/* can't create contexts without 3d renderer */
 	if (!vgdev->has_virgl_3d)
 		return 0;
 
-	/* allocate a virt GPU context for this opener */
+	/*
+	 * Reserve the context id here; the actual CTX_CREATE command is
+	 * deferred until the first CONTEXT_INIT ioctl or execbuffer,
+	 * so the context can carry its capset id and ring parameters.
+	 */
 	vfpriv = kzalloc(sizeof(*vfpriv), GFP_KERNEL);
 	if (!vfpriv)
 		return -ENOMEM;
 
-	get_task_comm(dbgname, current);
-	id = virtio_gpu_context_create(vgdev, strlen(dbgname), dbgname);
+	linux_mutex_init(&vfpriv->context_lock);
+
+	id = ida_alloc(&vgdev->ctx_id_ida, GFP_KERNEL);
 	if (id < 0) {
+		linux_mutex_destroy(&vfpriv->context_lock);
 		kfree(vfpriv);
 		return id;
 	}
 
-	vfpriv->ctx_id = id;
+	vfpriv->ctx_id = id + 1;
 	file->driver_priv = vfpriv;
 	return 0;
 }
@@ -310,6 +327,7 @@ void virtio_gpu_driver_postclose(struct drm_device *dev, struct drm_file *file)
 	vfpriv = file->driver_priv;
 
 	virtio_gpu_context_destroy(vgdev, vfpriv->ctx_id);
+	linux_mutex_destroy(&vfpriv->context_lock);
 	kfree(vfpriv);
 	file->driver_priv = NULL;
 }
