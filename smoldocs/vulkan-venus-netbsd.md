@@ -232,3 +232,36 @@ Facts (verified on qemu 11.0.2 against this lib; source: qemu 11.1.2):
 - gl devices need a GL display backend: add
   `-x "-display egl-headless -device virtio-gpu-gl-device,..."` to
   startnb-style boots; run under `sg render` (render node perms).
+
+## M2 outcome: fence panic root-caused and fixed (2026-12-28)
+
+The CONTROL-run panic (`uvm_fault cr2=0xa` in `virtio_gpu_fence_event_process`,
+first fence completion, 100% reproducible) was **not** in the virtio driver.
+`__dma_fence_is_later()` (drm2/linux compat) computed the 32-bit-seqno
+window as `(unsigned)a - (unsigned)b < INT_MAX` — **true when a == b**.
+virtio's event walk (`is_later(signaled, curr)`) matched the signaled fence
+against itself: inner loop signaled + `list_del` + `put` it, then the outer
+path — upstream-identical — `list_del`'d the poisoned node again and wrote
+through `0x2 + 8`. Fix = Linux `time_after32` semantics
+(`(int32_t)((uint32_t)b - (uint32_t)a) < 0`); equality is false again.
+Commit `4a6f5d53acf`. All in-tree callers (ttm, dma-resv, amdgpu, virtio)
+rely on the strict contract, so this is a tree-wide compat fix.
+
+Debug path (repro kept in p9-probe records d2-d8): SMOLXDBG scratch kernel
+carrying walk/emits dumps + a release-time tripwire proved the node was
+list-`del`'d inside its own event (poison `1/2` visible mid-function, no
+release fired) — ruling out UAF. Two rig lessons:
+- `build.sh kernel=` relinks but does **not** recompile stale objects
+  after config-option changes — delete `*.o`/`vers.o` when changing options.
+- SMOLXDBG with `DIAGNOSTIC` panics in autoconf at boot
+  (`virtiodrm0` child search among 2 iattr children, subr_autoconf.c KASSERT);
+  scratch debug kernels here must stay DIAGNOSTIC-free.
+
+M2 verdict on production SMOLX (`ec48fd6e…`, record `venusm2-d7`): getparam,
+get_caps, **execbuf fence_fd_out + poll signal** all pass against Debian
+qemu 11.0.2 `virtio-gpu-gl-device`. CONTEXT_INIT / CREATE_BLOB / ring_idx
+correctly `EINVAL` (host does not offer the bits — see Phase 0a host note);
+they are the first things to flip once our own qemu 11.1.2 offers
+`blob,context_init`. Two follow-up porting deltas staged: execbuf now drops
+the alloc fence ref after `cmd_submit` (was a per-submission leak vs
+upstream) and `sync_file_get_fence` type-checks the fd before deref.
