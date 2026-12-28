@@ -202,3 +202,33 @@ Consequences:
 - M3 check: pkgsrc Mesa 26.0.8 virtio ICD negotiates via
   VIRTGPU_PARAM_*/capsets (feature-based, not DRM-version-based) — must
   verify against our virtgpu driver on first contact.
+
+## Host-side venus stack (built 2026-12-28)
+
+Debian trixie's `libvirglrenderer1` has venus compiled out; we build
+our own and LD_PRELOAD it per-qemu-process (system libs untouched —
+standing host rule). Recipe:
+
+```
+git clone --branch virglrenderer-1.1.0 https://gitlab.freedesktop.org/virgl/virglrenderer.git
+# Debian 13 renamed drm.pc -> libdrm.pc; wrapper in ~/.local/pc/drm.pc
+PKG_CONFIG_PATH=$HOME/.local/pc meson setup build -Dvenus=true
+ninja -C build
+# lib: build/src/libvirglrenderer.so.1  (soname matches system)
+```
+
+Facts (verified on qemu 11.0.2 against this lib; source: qemu 11.1.2):
+
+- Venus exposes **no API symbols**; qemu enables it via
+  `virgl_renderer_init(VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER)`
+  then `virgl_renderer_get_cap_set(VENUS)`. `nm | grep venus` proves
+  nothing — the test is whether venus realize succeeds.
+- qemu gate (virtio-gpu.c): `venus=true` **requires `blob=true` and
+  `hostmem=<size>`**.
+- `venus=true,blob=true,hostmem=64M` **realizes on microvm
+  (`-device virtio-gpu-gl-device`)** too: the hostmem mapping is unused
+  without a PCI BAR/shm-region, guest runs HOST3D_GUEST blobs
+  (`host_visible=-`). venus on smolBSD microvms is host-side viable.
+- gl devices need a GL display backend: add
+  `-x "-display egl-headless -device virtio-gpu-gl-device,..."` to
+  startnb-style boots; run under `sg render` (render node perms).
