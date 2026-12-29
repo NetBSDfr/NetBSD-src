@@ -397,6 +397,33 @@ xetc mesavirt smolset` — comp sits before xbase because it only touches
 mesavirt/smolset ordering untouched. Note: that options.mk is gitignored
 by design (`.gitignore:26`, smoler-generated) — on-disk state + this doc are
 its persistence layer. Legacy staging (binutils 2.47, 7 aliases, ld swap)
-stays belt-and-suspenders; b17 = rebuild with comp + CRTGATE
-(`/usr/lib/crt0.o` present, `ld --version`=2.47) then LP→NJ→PK→XFER.
+stays belt-and-suspenders.
+
+## 2026-12-29 late night: b17 LP green, Unknown-OS ruling, libdrm wall
+
+b17 (image b9792317 with comp): CRTGATE green (`ldd /usr/bin/ld` now
+resolves `-lgnuctf.2` — base ld whole, confirming the comp-set root cause
+in-guest) and the campaign's **first green LP** (compile+link). meson then
+died on `Unknown OS smolbsd` at Mesa dist/meson.build:187 — inside
+`if dri_drivers.contains('auto')`. Ruling: `-Ddri-drivers=` (explicit
+empty), matching the pattern already used for gallium/vulkan/platforms.
+Explicit-empty is the ONLY safe form: a native-file declaring
+system=netbsd would make `system_has_kms_drm` TRUE and the auto branch
+would SET five classic dri-drivers (i915/i965/r100/r200/nouveau). All
+remaining `host_machine.system()`/kms_drm gates audited benign for smolbsd
+(state trackers disabled anyway, x86 ASM off = perf only,
+VK_USE_PLATFORM_DISPLAY_KHR unneeded by compute venus).
+
+Next wall found and pre-empted host-side: **no set ships libdrm headers or
+libdrm.pc** (xbase has only runtime `libdrm.so.3.8` + egl.pc; smolset the
+patched .so alone; pkgsrc pool empty) — venus includes `<xf86drm.h>` and
+`dependency('libdrm')` would go notfound (required:false ⇒ silent, then
+link failure). Staged `venus-ref/libdrm-stage.tgz` md5 6e34979ae20506f08f369a6539f1c614
+from `edgebsd-virgl-20261228/extras/libdrm-xsrc-smol-busid-fix.tar.gz`
+(4cff57e4…, libdrm 2.4.134 — the exact runtime lineage of smolset's
+libdrm.so.3.8): xf86drm{,Mode}.h, include/drm/*, flat include/libdrm/*,
+generated libdrm.pc, `libdrm.so`→`libdrm.so.3.8` symlink; mode-audited
+drwxr-xr-x root/root. b18 gate: meson must print
+`Run-time dependency libdrm found: YES 2.4.134` (marker DEPLIBDRM).
+
 
