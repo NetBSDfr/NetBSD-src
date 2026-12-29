@@ -375,3 +375,28 @@ Upstream contacts: both patches go out via **Pierre Pronchery**
 (EdgeBSD author — NOT Pelloux-Prayer; the note above naming him is
 obsolete). venus ICD in-guest build (Mesa 21.3.7 venus-only) in flight;
 A2 verdict = `vulkaninfo` showing "Virtio" on the v3 qemu venus line.
+
+## 2026-12-29 night: b16 crt0.o red → comp-set ruling
+
+In-guest ICD build progressed through binutils staging (b14: plain-name
+compiles green; ld swap to binutils 2.47 proven executing) but b16 went
+LP-red at link: `crt0.o: No such file or directory`. Host-side fact-check
+ended the A-vs-B debate (peer proposed `-B/usr/lib` vs symlink farm — both
+unbootable): **crt*.o exists nowhere in the image.** `sets/amd64/comp.tar.xz`
+(83M) is the sole carrier of `/usr/lib/crt*.o`, `/usr/lib/libgnuctf.so.2`
+(the DT_NEEDED that makes base `/usr/bin/ld` run — an earlier note claiming
+it was "absent from sets" was wrong, it is in comp) and the plain-name
+binutils; base/etc/xbase ship zero crt files. So the three apparent
+"NetBSD 11.x guest gaps" are ONE root cause: **SETS lacked comp** — and
+that is exactly why `service/maki/options.mk` and `service/build/options.mk`
+install `comp.${SETSEXT}` for buildable services.
+
+Fix: `service/xbase/options.mk` SETS now `base etc comp xbase xserver xfont
+xetc mesavirt smolset` — comp sits before xbase because it only touches
+`/usr/{bin,lib,include}` (never `/usr/X11R7`), leaving the load-bearing
+mesavirt/smolset ordering untouched. Note: that options.mk is gitignored
+by design (`.gitignore:26`, smoler-generated) — on-disk state + this doc are
+its persistence layer. Legacy staging (binutils 2.47, 7 aliases, ld swap)
+stays belt-and-suspenders; b17 = rebuild with comp + CRTGATE
+(`/usr/lib/crt0.o` present, `ld --version`=2.47) then LP→NJ→PK→XFER.
+
