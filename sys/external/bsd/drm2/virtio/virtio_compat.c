@@ -839,7 +839,9 @@ virtiodrm_match(device_t parent, cfdata_t match, void *aux)
 #define	VIRTIODRM_FEATURES						\
 	((1ULL << VIRTIO_GPU_F_VIRGL) |					\
 	 (1ULL << VIRTIO_GPU_F_EDID) |					\
-	 (1ULL << VIRTIO_GPU_F_RESOURCE_UUID))
+	 (1ULL << VIRTIO_GPU_F_RESOURCE_UUID) |				\
+	 (1ULL << VIRTIO_GPU_F_RESOURCE_BLOB) |				\
+	 (1ULL << VIRTIO_GPU_F_CONTEXT_INIT))
 
 static void
 virtiodrm_config_changed(void *arg)
