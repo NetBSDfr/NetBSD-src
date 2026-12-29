@@ -265,3 +265,28 @@ they are the first things to flip once our own qemu 11.1.2 offers
 `blob,context_init`. Two follow-up porting deltas staged: execbuf now drops
 the alloc fence ref after `cmd_submit` (was a per-submission leak vs
 upstream) and `sync_file_get_fence` type-checks the fd before deref.
+
+## M2 CLOSED (2026-12-29) — the "host doesn't offer blob" diagnosis was WRONG
+
+The blocker was on the **guest** side all along: `virtiodrm_config_attach`
+negotiated only VIRGL|EDID|RESOURCE_UUID (`VIRTIODRM_FEATURES`,
+virtio_compat.c), so RESOURCE_BLOB/CONTEXT_INIT were never acked — any
+qemu, any version, `blob=true` looked inert. d10 (qemu **11.2.0** user-
+supplied binary, mask unfixed) still showed `-resource_blob -context_init`;
+d11 with the 2-bit mask fix (`0d4cd4ba21d`, kernel `766342a3…`) shows
+`+resource_blob +context_init` and **m2test 0 failures / EXIT=0** —
+CONTEXT_INIT, CREATE_BLOB GUEST, ring-1 EXECBUF + fence poll all green
+(record `venusm2-d11-20261229-0533`). `-host_visible` remains expected
+(no hostmem region configured on the device).
+
+Host binary: `/home/imil/bin/qemu-system-x86_64`, self-built qemu 11.2.0,
+gl device + CONFIG_VENUS embedded, runs against Debian libs (needs
+`--L /usr/share/seabios --L /usr/share/qemu`; glboot-m4.sh adds this
+automatically when `QEMU=` is set). Rebuild flags of record: stock
+configure + `--disable-vnc-jpeg --disable-sndio --disable-brlapi` to
+avoid Ubuntu-soname deps; do NOT pass `--enable-modules` (would split
+the gl device into a shipped .so).
+
+Next: host venus E2E — `-device virtio-gpu-gl-device,venus=true,blob=true,
+hostmem=...` + guest mesa virtio (venus) ICD; virglrenderer venus-side
+fallback build delegated to smolBSD-userland.
