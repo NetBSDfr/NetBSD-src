@@ -290,3 +290,51 @@ the gl device into a shipped .so).
 Next: host venus E2E — `-device virtio-gpu-gl-device,venus=true,blob=true,
 hostmem=...` + guest mesa virtio (venus) ICD; virglrenderer venus-side
 fallback build delegated to smolBSD-userland.
+
+## LAVAPIPE MILESTONE (2026-12-29) — vulkaninfo GREEN in the guest
+
+`vulkaninfo --summary` exits **0** in the SMOLX microvm (kernel
+`766342a3…`) against **official pkgsrc 11.0_2026Q4 binaries only**:
+
+    apiVersion    = 1.4.363
+    deviceType    = PHYSICAL_DEVICE_TYPE_CPU
+    deviceName    = llvmpipe (LLVM 22.1.8, 256 bits)
+    driverID      = DRIVER_ID_MESA_LLVMPIPE
+    driverInfo    = Mesa 26.3.2 (LLVM 22.1.8)
+    conformanceVersion = 1.3.1.1
+
+Record `vkinfo-e11b-20261229-0733.raw.txt`; full output kept at
+`venus-ref/vkinfo.out`. Guest env: `LD_LIBRARY_PATH=/mnt/x11/usr/X11R7/lib:
+/usr/pkg/lib`, `VK_ICD_FILENAMES=/usr/pkg/share/vulkan/icd.d/
+lvp_icd.x86_64.json`. `/mnt` = 9p share of `venus-ref/` with `/usr/pkg` a
+symlink to `/mnt/pkg`.
+
+Install path that worked — **skip pkg_add entirely**: extract the pool
+tars **host-side** into the share (`mesa-26.3.2, vulkan-loader/tools/
+headers-1.4.363, wayland, libxkbcommon, zstd, expat, jsoncpp, libffi` —
+XZ `.tgz`, pkg-root-relative members) + Xenocara closure from NetBSD-11.1
+`xbase.tar.xz` into `/mnt/x11`. NetBSD `pkg_add -f` still hard-fails on
+`+CONTENTS @pkgdep` deps not *registered* in the pkgdb (mesa→clang,
+wayland→libepoll-shim, …); registration is not needed to RUN files —
+`libvulkan_lvp.so` NEEDED resolves against the share (libLLVM.so.22.1 and
+libepoll-shim.so.0 already present) + x11 + base. No `renderD` node needed
+by lvp (`/dev/dri` cards exist but are untouched).
+
+Gotchas found en route: (1) pkgsrc dep metadata lives at the END of
++CONTENTS (`@pkgdep`), there is no +REQUIRED_BY in the tgz; (2) 9p
+loose-cache: after guest `rm -rf /mnt/pkg/pkgdb` the same boot still saw
+"already recorded as installed"; (3) **intermittent virtio-9p stall** —
+twice the guest blocked on a 9p op (once on first `ls` glob after boot,
+once inside vulkaninfo's library reads) with qemu 9p threads idle ~2 %
+CPU; a plain relaunch cleared it (e10/e11 lost, e8/e9/e10d/e11b fine);
+(4) guest tar *writes* over 9p stalled solid (e10c) — host-side staging
+sidesteps; (5) `QEMU=` env must be set for glboot (else qboot.rom death);
+(6) orphaned p9-probe drivers SIGTERM whatever holds `qemu-base.pid` on
+timeout — always `pgrep` before launch (killed e8 mid-run).
+
+Remaining for true venus E2E (parked): qemu mmio+venus hostmem segfault
+(`virtio-gpu-gl.c` adds hostmem subregion; container init PCI-only —
+upstream bug, mmio/q35 both ruled out by user), pkgsrc virtio-ICD
+question, venus-protocol version pairing — all queued for P.-E.
+Pelloux-Prayer. llama.cpp Vulkan-on-lavapipe smoke test is the natural
+next step now that a Vulkan device exists in-guest.
