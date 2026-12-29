@@ -338,3 +338,40 @@ upstream bug, mmio/q35 both ruled out by user), pkgsrc virtio-ICD
 question, venus-protocol version pairing — all queued for P.-E.
 Pelloux-Prayer. llama.cpp Vulkan-on-lavapipe smoke test is the natural
 next step now that a Vulkan device exists in-guest.
+
+---
+
+## 2026-12-29 evening milestone: venus-mmio gate OPEN + GLX regression CLOSED
+
+Two upstreamable fixes landed since the parked state above:
+
+1. **qemu v3 (mmio hostmem)** — hostmem container init factored into
+   `virtio_gpu_base_hostmem_setup()` (idempotent; PCI reuses), plus
+   `hostmem-base=` property and a SHM register block on virtio-mmio
+   (SHM_SEL/LEN/BASE answer child id 1). Verified live e22b: guest sees
+   `+host_visible` over **virtio-mmio**, zero kernel changes. Patch:
+   `~/src/qemu-patch/venus-mmio-hostmem-v3.patch` (user builds, 11.2.0).
+2. **kernel param 7** — `VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs` was missing
+   from `virtio_gpu_getparam_ioctl`; Mesa's DRM winsys zeroes rejected
+   params, so `param_supported_capset_ids` became 0 and the virgl winsys
+   refused with "No virgl contexts available on host" → softpipe. The
+   driver already computes `vgdev->capset_id_mask`; commit 0c96019
+   exports it (uint64, upstream-aligned). **This was the whole GLX
+   regression** — device-side, transport, Mesa and image were all fine.
+
+Verdict (a1m, record xbaseS-a1m-20261229-1131): renderer
+`virgl (virgl (NVIDIA GeForce RTX 3090/PCIe/SSE2))` — the double-wrap is
+the truthful nested topology (this host is itself a qemu VM; rig GPU is
+**NVIDIA**, October's AMD RX 7600 string was a different machine).
+
+**Shipping recipe (GLX, final)**: smolset-last sets + xsrc-smol Mesa
+monolith `73e169c2` + v3 qemu `7864f60e` + param-7 SMOLX `ab7a9517`
+(`-m 512`). Diagnostics that cracked it: kernel logs "cap set" WITH a
+space (grep patterns matching 'capset' miss it); Mesa winsys source of
+truth is xsrc-smol `virgl_drm_winsys.c` (params loop :1206, refusal
+:1173); venus ICD is unaffected by param 7 (uses GET_CAPS capset 4).
+
+Upstream contacts: both patches go out via **Pierre Pronchery**
+(EdgeBSD author — NOT Pelloux-Prayer; the note above naming him is
+obsolete). venus ICD in-guest build (Mesa 21.3.7 venus-only) in flight;
+A2 verdict = `vulkaninfo` showing "Virtio" on the v3 qemu venus line.
