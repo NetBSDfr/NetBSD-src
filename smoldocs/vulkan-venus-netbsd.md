@@ -537,3 +537,58 @@ ready) and the **GLX guard is green**: `OpenGL renderer string: virgl
 (virgl (NVIDIA GeForce RTX 3090/PCIe/SSE2))`, Mesa 21.3.7 — enabling venus
 did NOT regress GLX. (run1 bailed on a scanner regex defect, own-caught;
 driver97: renderer-only pattern, findall, pass if ANY line has virgl.)
+
+## 2026-12-29 late night: A2 probe arc — vkCreateInstance -3 root-caused to kernel getparam gates
+
+Loader-free probe arc: `venus-ref/vkprobe.py` (ctypes, drives the ICD via the
+`vk_icd*` interface: negotiate → CreateInstance → EnumeratePhysicalDevices).
+Results: **ICD healthy in-guest** (dlopen + `NEG rc=0 version=5` every run);
+`vkCreateInstance` returns **-3 (INITIALIZATION_FAILED) guest-side, before any
+host contact** — proven by VK_LOADER_DEBUG producing *zero* output even when
+forced through qemu's stderr (A2d2). The nested-host lavapipe lever (see
+previous section) was **never the discriminator at this gate**; it becomes
+relevant only once instance init crosses to the host (info-ring exchange).
+
+Source dissection (vendored tree verified byte-identical lineage with the
+built SRC; NOTE: xsrc-smol "Mesa 21.3.7" actually carries a **modern venus
+layout** — `vn_renderer_virtgpu.c`, sync-queue era, bundled `drm-uapi/` with
+NetBSD's 1-based param numbering — the GLX-safe reason): venus virtgpu init
+order = open_device → **init_params** → init_capset → init_context. Two hard
+gates in `init_params` (`vn_renderer_virtgpu.c:1431-1455`):
+
+1. `required_params[]` demands `VIRTGPU_PARAM_CROSS_DEVICE` (=5) non-zero.
+   NetBSD's getparam switch: `value = 0; /* resource uuid not ported in this
+   tree */`. Hard zero → "required kernel param 5 is missing" → -3.
+2. `VIRTGPU_PARAM_MAX_SYNC_QUEUE_COUNT` — mesa `#define`s it **100** when the
+   uapi lacks it; NetBSD's switch has no case → `-EINVAL` → val 0 → "no sync
+   queue support" → -3. Latent behind gate 1.
+
+Both fire pre-host, matching every observation (loader silence, lvp
+no-effect, rc=-3 stable across A2c'/A2d2). Diagnostic tools built for
+confirmation: `venus-ref/getparams.c` (v2, md5 27128be4 — v1 was a master
+artifact bug: `.value` is a USER POINTER the kernel writes through; leaving
+it NULL → EFAULT; v2 poisons the buffer 0xEE so failed-ioctl reads print
+0xEEEE…, unmistakable from a legit zero) and `VN_DEBUG=INIT` (venus debug
+env → vn_log to stderr).
+
+**RULING (pre-committed on source evidence, boot confirmation pending):**
+kernel does NOT get lied to. **SRCPATCH #2** to the xsrc-smol mesa series
+(beside the uname-branding patch #1): relax exactly these two init gates —
+drop CROSS_DEVICE from `required_params[]` (no cross-device interop in this
+stack; resource uuid unported; venus enumeration never uses it) and soften
+the sync-queue gate to `max_sync_queue_count = getparam(...)` (zero = no CS;
+the sync-queue consumers are device/CS-level sites only — batch :537,
+renderer_info :1364 — NOT the instance+enumerate path that is this
+milestone). Kernel-side real support (uuid for param 5; param 100 +
+sync-queue ctrl forwarding) = A3 items for Pierre. A2f after patch =
+incremental ninja rebuild → `venusicd-v2.tgz` (v1 artifact preserved for
+A3) → probe with lvp lever ON: past these gates, init DOES cross to the
+host (info-ring blob + device_info), where the nested-host lavapipe bypass
+first becomes load-bearing.
+
+Transport note (A2E2): GPGATE's ~400 B one-liner hit the known INLOSS
+family (command body dropped, newline survived → bare prompt, zero output,
+REC1 liveness instant). Countermeasure now structural: GPGATE split into
+fetch+md5 / compile+run (each < 200 B) — two attributable gates instead of
+one ambiguous one. If the SPLIT form sees the same zero-output event, the
+drop window itself becomes the subject: hold, no boot-firing into it.
