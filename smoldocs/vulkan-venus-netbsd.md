@@ -592,3 +592,60 @@ REC1 liveness instant). Countermeasure now structural: GPGATE split into
 fetch+md5 / compile+run (each < 200 B) — two attributable gates instead of
 one ambiguous one. If the SPLIT form sees the same zero-output event, the
 drop window itself becomes the subject: hold, no boot-firing into it.
+
+## 2026-12-29 deep night: wire-format generational wall — ICD goes upstream Mesa
+
+A2F5 ran the SP2-patched chain green end-to-end (31 gates, `venusicd-v2.tgz`
+md5 87c1fd91c9c6bc54217161bd063775c5, 275,120 B — v1 preserved beside it;
+the pair is itself the artifact lineage of the wall crossed) and the probe
+crossed BOTH relaxed gates, dying one step later at the first genuinely
+boundary-crossing field:
+
+    MESA-VIRTIO: debug: wire format version 1 != 0
+    vn_CreateInstance: VK_ERROR_INITIALIZATION_FAILED
+
+Decode (vendored source + upstream history): `vn_instance_init_renderer`
+compares the HOST's `wire_format_version` (from the venus capset, filled by
+virglrenderer at offset 0 of `virgl_renderer_capset_venus`) against the
+ICD's GENERATED constant — `venus-protocol/vn_protocol_driver_info.h:
+vn_info_wire_format_version() { return 0; }` with `vk_xml 1.2.182`, the
+2022-era venus-protocol generation. Host `libvirglrenderer1` 1.1.0-2 carries
+the venus-protocol-1.0 **stable wire-format-1** generation (the bump
+happened with venus-protocol 1.0, mid-2024; mesa later made requiring the
+stable format an early check). Generations differ → not a constant to bump:
+wire 0 vs 1 means different serialization layouts; lying either side
+corrupts at the first command.
+
+Two host facts corrected on the way: (1) Debian trixie's `libvirglrenderer1`
+**has venus compiled in** — every A2 boot's capset id 4 comes from the
+system library; the M2-era "venus compiled out, LD_PRELOAD our build" recipe
+is stale (no preload exists in any current driver/glboot — grepped). (2)
+**xsrc trunk == netbsd-11** for `src/virtio` (git-diff empty): NetBSD's
+vendored "Mesa 21.3.7" is wire-0 generation across all local branches and
+cannot pair with current virglrenderer — an A3 headline item for Pierre.
+Upstream doc cross-check (docs.mesa3d.org drivers/venus): modern venus
+kernel params = {3D_FEATURES, CAPSET_QUERY_FIX, RESOURCE_BLOB,
+HOST_VISIBLE, CONTEXT_INIT} — **no CROSS_DEVICE** (validates SRCPATCH #2a
+against upstream's current thinking), and lavapipe 22.1+ is an explicitly
+supported venus host backend (the lvp lever is legitimate, not a hack).
+
+**RULING: no host downgrade** (qemu links the 1.1-era API incl.
+`resource_get_info_ext`; would risk the secured GLX stack), **no constant
+lie** (layout mismatch). **The ICD moves up a generation: upstream Mesa
+25.0.7** — wire-1, C-only venus, contemporaneous pairing with host
+virglrenderer 1.1.0, conservatively chosen from reachable sources.
+Fetch saga (host has partial net: no IPv6 route, `archive.freedesktop.org`
+does not resolve at all — names on the Fastly v6 block fail silently):
+official mirrors probed (osuosl 404-path, dri/ftp.freedesktop dead ends) →
+**Debian pool serves the verbatim upstream orig tarball**
+(`deb.debian.org/debian/pool/main/m/mesa/mesa_25.0.7.orig.tar.xz`, sha256
+cross-checked against the upload's `.dsc`). Release tarballs inline the
+venus-protocol submodule content — GitHub codeload archives do NOT, so the
+official orig is the only clean lineage (no unofficial mirrors, A3 purity).
+
+Next: host-side audit of 25.0.7 source (generated wire-format constant,
+required_params list, sync-queue gate presence, SRCPATCH #1 branding site,
+meson flags + toolkit compat) → A2G spec = the proven full-chain driver
+lineage with SRC swapped to 25.0.7 + ported patch set + adjusted flags.
+SRCPATCH #2 may shrink (no CROSS_DEVICE in modern list) or shift (sync-queue
+gate) — audit decides, spec will say.
