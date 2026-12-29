@@ -427,3 +427,113 @@ drwxr-xr-x root/root. b18 gate: meson must print
 `Run-time dependency libdrm found: YES 2.4.134` (marker DEPLIBDRM).
 
 
+
+## 2026-12-29 night: b18→b36 — ICD build chain CLOSED end-to-end (artifact landed)
+
+Eight boot iterations closed every remaining toolchain wall; b33 was the
+first real compile, b36 a clean one-shot producing the shipped artifact.
+Wall sequence, each named and ruled same-day:
+
+1. **X11 wall (b18)**: `Vulkan drivers require dri3 for X11` at
+   dist/meson.build:570. Ruling: full headless — `-Dplatforms=
+   -Dglx=disabled -Degl=disabled` (egl-native-platform=surfaceless).
+   Every xcb dependency lives inside `if with_platform_x11`; venus is a
+   **compute-only, WSI-free driver**, and llama.cpp's Vulkan backend runs
+   headless anyway. DEPLIBDRM went green same boot
+   (`Run-time dependency libdrm found: YES 2.4.134`).
+2. **SOURCE WALL #1 — uname branding (b19)**: dist/meson.build:1522 tests
+   `host_machine.system() != 'netbsd'`, which silently does NOT fire in
+   smolBSD microvms (`uname -s` = `smolBSD` → meson system() = `smolbsd`),
+   so `-DHAVE_PTHREAD_SETAFFINITY` landed and `src/util/u_thread.h` failed
+   to compile under `__NetBSD__ && HAVE_PTHREAD_SETAFFINITY` (cpuset/
+   CPU_SETSIZE/CPU_ISSET used before NetBSD's declarations at :188). Fix =
+   SRCPATCH one-liner: `not in ['netbsd', 'smolbsd']`. Patch #1 of the
+   xsrc-smol mesa series (beside the busid fix). **Lesson for upstream:
+   uname branding silently disables every `==/!= 'netbsd'` gate in every
+   downstream port.**
+3. **python plain-name (b20)**: toolkit ships python3.13 only; meson's
+   shebang works but `python3` lookups fail → PYALIAS symlink gate.
+4. **mako wall + trap behind it (b21–b22)**: mako probe itself dies on
+   py3.13 (`from distutils.version import StrictVersion`, PEP 632).
+   Ruling: official PyPI trio staged — mako 1.4.3 + markupsafe 3.0.4 +
+   setuptools 84.2.1 (its `distutils-precedence.pth` restores
+   `import distutils`). No patching vendored trees for this.
+5. **yacc wall (b23)**: Mesa's c99 branch searches ONLY `bison`/`byacc`;
+   comp's `/usr/bin/yacc` is btyacc (invisible to the probe AND
+   flag-incompatible). Primary: pkgsrc byacc bin staged
+   (byacc-20260126.tgz, md5 32127056); fallback byacc-from-source
+   bootstrap; ultimate fallback: tarball ships generated parsers, cc-only.
+
+**Stall taxonomy rewritten (b24–b32).** The MASTAGE freeze (b27) turned out
+to be **output-direction only**: input had been delivered at send-time and
+the operation SUCCEEDED — the final bail-time grep captured `OKMASTAGE` in
+the whole-burst flush. Three modes frozen: OUTSTALL-OUT (output freeze; all
+instances recovered by recheck; worst rescue 784 s), INLOSS (input byte-drop
+→ quote-parity shell jam, b30; MAX_CANON ruled out via AST, 328 B), and
+FULL-freeze (none observed post-reclassification). No-X removes the
+X-correlated windows (4/4 → 6/7 clean) but not the chardev/mux path freezes.
+Permanent defenses: recheck gate + bail-time final grep + Ctrl-C pre-probe +
+one idempotent retry + `check_contract.py` marker-contract pre-flight
+(standard: 15 gates, 0 failures before any launch).
+
+**No-X build-boot template CLOSED.** `kern.bootargs` does not exist in
+NetBSD (OpenBSD-ism); platform-native knob = QEMU fw_cfg: `startnb -e
+NOX=1` → `opt/org.smolbsd.var.NOX` → `/etc/include/qemufwcfg` exports exact
+`$NOX`. xbase's hand-rolled rc never ran basicrc's loader — one-line source
+added before the session.sh line. NOXGATE's three-way discrimination
+(dmesg / ls / env) root-caused two further walls in ~2 min each. Build boots
+now reach the shell in 65–85 s with X off.
+
+**GREEN.** b33: `[144/144] Linking target src/virtio/vulkan/
+libvulkan_virtio.so` in 49 s. One build-graph subtlety: the ICD json is a
+meson `custom_target` (`virtio_icd.amd64.json` — `host_machine.cpu()` =
+`amd64`, not `x86_64`) NOT in the `.so` dependency graph, so a targeted
+ninja never builds it → dedicated ICD-JSON-BUILD discovery gate. The json's
+`library_path` is baked from the setup-time prefix → PK2 rewrites it to the
+`/usr/X11R7/lib/...` absolute path. b36: clean one-shot, 26 steps, ~5.5 min,
+zero stalls, XFER md5 pair matched.
+
+**ARTIFACT (master-verified host-side).** `/home/imil/src/venus-ref/
+venusicd.tgz`, md5 `486c979312ca4abcf1a739103de3562c`, 275,129 B:
+`usr/X11R7/lib/libvulkan_virtio.so` + `usr/X11R7/share/vulkan/icd.d/
+virtio_icd.json` (api 1.2.195, absolute library_path), modes root/wheel only.
+readelf: ELF64 DSO, SONAME correct; `vk_icdNegotiateLoaderICDInterfaceVersion`,
+`vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr` exported;
+NEEDED includes libdrm.so.3, libexpat, **libstdc++.so.7** (C++ link despite
+C sources; resolves to /usr/pkg/gcc14/lib). `-Wenum-int-mismatch` in
+vn_physical_device.c (gcc 14 vs 21.3.7) audited benign.
+
+## 2026-12-29 night: A2 goal-boot preflight — no loader exists, nested-host poisoning
+
+Host-side preflight before the goal boot found **the guest has no Vulkan
+loader and no tools**: zero vulkan files in every `sets/amd64/*.tar.xz`, no
+vulkan-loader/vulkan-tools bins staged in repo/, no `libvulkan.so.1`
+anywhere. Loader acquisition is out of scope tonight (cmake chain = A3
+story); VKPROBE therefore became **loader-free**: `venus-ref/vkprobe.py`
+(ctypes) dlopens the ICD directly, negotiates the ICD interface via
+`vk_icd*`, creates a bare instance and enumerates physical devices — the
+exact call sequence a loader would forward. PASS = negotiate rc 0 +
+CreateInstance rc 0 + ≥1 device; deviceName is NOT judged (venus passes
+through the host device's properties).
+
+Second finding: **this build host is itself a nested VM** — the guest's
+GLX renderer reads `virgl (virgl (NVIDIA GeForce RTX 3090))` — and its own
+`/usr/share/vulkan/icd.d/virtio_icd.json` is broken
+(`vkCreateInstance → ERROR_OUT_OF_HOST_MEMORY`), which the loader treats as
+fatal and thus **all** host-side instance creation fails — including the
+one virglrenderer's venus layer performs inside qemu. Standalone lavapipe
+works (Vulkan 1.4.305, llvmpipe/LLVM 19). Lever if the probe fails on
+INCOMPATIBLE/INIT: launch qemu with
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` so the host-side
+venus lands on lavapipe. Host virglrenderer = 1.1.0 **with venus compiled
+in**; secondary suspect stays venus wire-protocol version (Mesa 21.3.7 ICD
+vs 1.1.0 host) — fallback is a newer ICD from the staged mesa-virtio tree,
+the b36 chain is a scripted 5.5-minute rebuild.
+
+A2 run1 (boot script: `glboot-xa2.sh` — xbase image + exact venus device
+line `virtio-gpu-gl-device,venus=true,blob=true,hostmem=256M,hostmem-base=
+0xe0000000`, egl-headless, X on) went **CAPSET id 4 TRUE** (kernel venus
+ready) and the **GLX guard is green**: `OpenGL renderer string: virgl
+(virgl (NVIDIA GeForce RTX 3090/PCIe/SSE2))`, Mesa 21.3.7 — enabling venus
+did NOT regress GLX. (run1 bailed on a scanner regex defect, own-caught;
+driver97: renderer-only pattern, findall, pass if ANY line has virgl.)
