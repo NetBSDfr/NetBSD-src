@@ -155,8 +155,7 @@ static int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 
 	if (exbuf->flags & VIRTGPU_EXECBUF_RING_IDX) {
 		ring_idx = exbuf->ring_idx;
-		if (ring_idx >= vfpriv->num_rings ||
-		    !(vfpriv->ring_idx_mask & (1ULL << ring_idx)))
+		if (ring_idx >= vfpriv->num_rings)
 			return -EINVAL;
 	}
 

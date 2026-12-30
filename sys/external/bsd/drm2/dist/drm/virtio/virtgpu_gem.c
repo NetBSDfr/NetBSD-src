@@ -257,12 +257,25 @@ int virtio_gpu_mode_dumb_mmap(struct drm_file *file_priv,
 		struct virtio_gpu_object_vram *vram =
 		    to_virtio_gpu_vram(qobj);
 
-		/* let the RESOURCE_MAP_BLOB answer land */
-		wait_event(vgdev->resp_wq,
-			   vram->map_state != VIRTIO_GPU_VRAM_STATE_INITIALIZING);
-		if (vram->map_state != VIRTIO_GPU_VRAM_STATE_OK) {
-			drm_gem_object_put_unlocked(gobj);
-			return -EINVAL;
+		/*
+		 * Only a MAPPABLE blob ever has a RESOURCE_MAP_BLOB in
+		 * flight (virtio_gpu_vram_create gates the send on the
+		 * flag); waiting on map_state for any other vram object
+		 * waits for an answer that can never come.  Bound the
+		 * wait so a lost answer surfaces as -EBUSY, not a wedge.
+		 */
+		if (qobj->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE) {
+			if (!wait_event_timeout(vgdev->resp_wq,
+				vram->map_state !=
+				    VIRTIO_GPU_VRAM_STATE_INITIALIZING,
+				10 * HZ)) {
+				drm_gem_object_put_unlocked(gobj);
+				return -EBUSY;
+			}
+			if (vram->map_state != VIRTIO_GPU_VRAM_STATE_OK) {
+				drm_gem_object_put_unlocked(gobj);
+				return -EINVAL;
+			}
 		}
 	}
 	*offset_p = drm_vma_node_offset_addr(&gobj->vma_node);

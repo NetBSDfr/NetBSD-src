@@ -1161,6 +1161,7 @@ virtio_gpu_cmd_resource_map(struct virtio_gpu_device *vgdev,
 	struct virtio_gpu_resource_map_blob *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
 	struct virtio_gpu_object_array *objs;
+	struct virtio_gpu_resp_map_info *resp_buf;
 	int ret;
 
 	objs = virtio_gpu_array_alloc(1);
@@ -1168,10 +1169,26 @@ virtio_gpu_cmd_resource_map(struct virtio_gpu_device *vgdev,
 		return -ENOMEM;
 	virtio_gpu_array_add_obj(objs, &bo->base.base);
 
+	/*
+	 * FIX3 (venus W3): the map response (32 B) exceeds
+	 * MAX_INLINE_RESP_SIZE, so get_vbuf uses this caller-owned
+	 * buffer and free_vbuf kfrees it on reclaim (upstream
+	 * virtio_gpu_cmd_map).  This port had dropped the alloc and
+	 * passed NULL: the resp sg hit the shim with sg_kva == NULL,
+	 * add_sgs returned -EINVAL, and the command was silently
+	 * dropped at the non-ENOSPC branch in queue_ctrl_buffer_locked.
+	 */
+	resp_buf = kzalloc(sizeof(*resp_buf), GFP_KERNEL);
+	if (!resp_buf) {
+		virtio_gpu_array_put_free(objs);
+		return -ENOMEM;
+	}
+
 	cmd_p = virtio_gpu_alloc_cmd_resp
 		(vgdev, virtio_gpu_cmd_resource_map_cb, &vbuf, sizeof(*cmd_p),
-		 sizeof(struct virtio_gpu_resp_map_info), NULL);
+		 sizeof(struct virtio_gpu_resp_map_info), resp_buf);
 	if (IS_ERR(cmd_p)) {
+		kfree(resp_buf);
 		virtio_gpu_array_put_free(objs);
 		return PTR_ERR(cmd_p);
 	}
