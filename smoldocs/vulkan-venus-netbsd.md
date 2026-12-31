@@ -649,3 +649,33 @@ meson flags + toolkit compat) → A2G spec = the proven full-chain driver
 lineage with SRC swapped to 25.0.7 + ported patch set + adjusted flags.
 SRCPATCH #2 may shrink (no CROSS_DEVICE in modern list) or shift (sync-queue
 gate) — audit decides, spec will say.
+
+## Wire reality check: ring_idx fences + the fence-feedback wall (2026-12-31, A2G campaign)
+
+Sections 2.2/2.4 above describe ring-indexed fences as if `ring_idx` rode
+the control header.  It does NOT: `sys/dev/pci/viogpu.h` `virtio_gpu_ctrl_hdr`
+carries `fence_ctx`/`fence_id` but **no `ring_idx` member**, and `viogpu.c`
+builds that header kernel-side — so the wire ring_idx is always 0 no matter
+what the command ring does, and the per-context `base_fence_ctx + ring_idx`
+identity silently collapses to ring 0.  This is a spec-vs-implementation
+gap, not a runtime regression (single-ring submit works; multi-ring fence
+identity is dead on the wire).
+
+Consequence for venus: the guest ICD's fence-feedback-slot wait branch
+(Mesa 25.0.7 `vn_GetFenceStatus`) depends on host-written feedback slots
+whose marking machinery rides the ring_idx channel — it can never mark in
+this transport, and the wait is an honest local poll that never sees a
+signal.  vtest stays green because its timed submits land on ring 1, where
+vkr's sync leg marks the timeline locally after the host wait; the boot's
+dEQP-style queue timeline sits on a ring whose slots nothing in this
+transport can ever mark.  virtio-gpu also carries no fence-FD transport,
+so the import branch never fires (fd<0 on every CreateFence).
+
+**Required workaround:** launch venus guests with `VN_PERF=no_fence_feedback`
+(Mesa 25.0.7: single comma-list `VN_PERF` var — the per-option
+`VN_PERF_*` form does not exist and silently no-ops).  It disables the
+feedback slot so fence status becomes a `vkGetFenceStatus` host round-trip
+through the proxy, which works end-to-end (validated to 256/256 compute on
+manolin, ledger entries 36-40).  The proper fix is the kernel-side header
+gap (add ring_idx to the ctrl hdr + stamp + ICD channel), tracked as the
+transport limitation on the 3090 rollout list.
